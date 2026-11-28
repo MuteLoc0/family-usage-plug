@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>家庭组周额度</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <h1>家庭组周额度</h1>
+        <p id="sync-state" class="sync-state" data-kind="idle" role="status">正在读取同步状态</p>
+      </div>
+      <button id="refresh" class="primary" type="button">立即刷新</button>
+    </header>
+
+    <nav class="navigation" aria-label="面板">
+      <button data-panel="usage" aria-pressed="true">本周用量</button>
+      <button data-panel="history" aria-pressed="false">历史周报</button>
+      <button data-panel="pricing" aria-pressed="false">单价与基准</button>
+      <button data-panel="settings" aria-pressed="false">设置</button>
+    </nav>
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <section id="usage" class="panel" aria-label="本周用量">
+      <div class="pool-switch" aria-label="额度池">
+        <button data-pool="all" aria-pressed="true">总览</button>
+        <button data-pool="gemini" aria-pressed="false">Gemini Models</button>
+        <button data-pool="claude_gpt" aria-pressed="false">Claude &amp; GPT</button>
+      </div>
+      <div id="metrics"></div>
+      <div id="members"></div>
+    </section>
+
+    <section id="history" class="panel" aria-label="历史周报" hidden>
+      <div class="section-heading">
+        <h2>历史周报</h2>
+        <label class="filter">额度池
+          <select id="history-pool">
+            <option value="all">全部</option>
+            <option value="gemini">Gemini Models</option>
+            <option value="claude_gpt">Claude &amp; GPT</option>
+          </select>
+        </label>
+      </div>
+      <div id="history-content"></div>
+    </section>
+
+    <section id="pricing" class="panel" aria-label="单价与基准" hidden>
+      <form id="budget-form" class="card form-card">
+        <h2>周额度基准</h2>
+        <div class="field-grid">
+          <label>Gemini Models（USD）<input name="gemini" type="number" min="0.01" step="any" required></label>
+          <label>Claude &amp; GPT（USD）<input name="claude_gpt" type="number" min="0.01" step="any" required></label>
+          <label>套餐名称<input name="plan_hint" type="text"></label>
+        </div>
+        <div class="actions"><button class="primary" type="submit">保存周基准</button></div>
+      </form>
+      <form id="pricing-form" class="card form-card">
+        <h2>模型 API 单价</h2>
+        <p class="muted">单位为 USD / 百万 Token。按表格顺序匹配，默认规则放在最后。</p>
+        <label class="short-field">USD 兑 CNY<input name="usd_to_cny" type="number" min="0.01" step="any" required></label>
+        <div class="table-scroll">
+          <table class="pricing-table">
+            <thead><tr><th scope="col">规则 / 模型</th><th scope="col">额度池 / 匹配词</th><th scope="col">输入</th><th scope="col">缓存读取</th><th scope="col">输出</th><th scope="col">操作</th></tr></thead>
+            <tbody id="pricing-rows"></tbody>
+          </table>
+        </div>
+        <div class="actions">
+          <button type="button" id="add-model">添加规则</button>
+          <button class="primary" type="submit">保存模型单价</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="settings" class="panel" aria-label="设置" hidden>
+      <form id="settings-form" class="card form-card">
+        <h2>服务器连接</h2>
+        <div class="field-grid">
+          <label>服务器地址<input name="serverUrl" type="text" placeholder="quota.example.com 或 192.168.1.10:8787" spellcheck="false"></label>
+          <label>家庭组令牌<input name="groupToken" type="password" autocomplete="new-password"></label>
+          <label>昵称<input name="nickname" type="text" placeholder="默认使用 Antigravity 账户名称" maxlength="160"></label>
+          <label>成员识别
+            <select name="identityMode"><option value="account">按账户</option><option value="device">按设备</option></select>
+          </label>
+          <label>同步间隔（秒）<input name="syncIntervalSec" type="number" min="30" step="1" required></label>
+        </div>
+        <label class="check"><input name="enabled" type="checkbox">启用用量采集与同步</label>
+        <div class="actions">
+          <button type="button" id="test-connection">测试连接</button>
+          <button class="primary" type="submit">保存设置</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

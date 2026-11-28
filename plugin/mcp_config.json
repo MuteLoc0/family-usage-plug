@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agy-family-usage": {
+      "command": "/bin/sh",
+      "args": ["${PLUGIN_ROOT}/bin/run_mcp.sh"]
+    }
+  }
+}

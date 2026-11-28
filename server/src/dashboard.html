@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>家庭用量 · Antigravity</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f5f6f6;
+  --panel: #fff;
+  --quiet: #f8f9f9;
+  --line: #dde2e4;
+  --ink: #1d272b;
+  --muted: #58666e;
+  --accent: #355a60;
+  --selected: #e7eff0;
+  --error: #a03835;
+  font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171b1d;
+    --panel: #202629;
+    --quiet: #232a2d;
+    --line: #353f43;
+    --ink: #edf1f1;
+    --muted: #a7b3b8;
+    --accent: #a4c8c9;
+    --selected: #293c40;
+    --error: #f0a39e;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); }
+header { border-bottom: 1px solid var(--line); background: var(--panel); }
+.wrap { width: min(100% - 48px, 1120px); margin-inline: auto; }
+header .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 72px; flex-wrap: wrap; padding: 12px 0; }
+.brand { color: var(--accent); font-size: .94rem; font-weight: 650; letter-spacing: .035em; }
+form, .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+input, button { font: inherit; color: inherit; }
+input { width: min(54vw, 250px); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--quiet); }
+button { cursor: pointer; padding: 8px 13px; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; }
+button:hover, button[aria-pressed="true"] { background: var(--selected); }
+button:disabled { opacity: .6; cursor: wait; }
+button.primary { background: var(--ink); color: var(--panel); border-color: var(--ink); font-weight: 600; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+main.wrap { margin-block: 40px 60px; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: clamp(1.9rem, 4vw, 2.6rem); font-weight: 690; letter-spacing: -.035em; line-height: 1.2; }
+h2 { font-size: 1.15rem; font-weight: 650; }
+h3 { font-size: 1rem; font-weight: 650; }
+small, .muted { color: var(--muted); }
+.heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+#status { margin-top: 8px; min-height: 1.5em; color: var(--muted); }
+#status.error, .error { color: var(--error); }
+.cycles { display: grid; gap: 0; padding: 0 16px; }
+.cycle { display: grid; grid-template-columns: 132px 1fr auto; gap: 12px; align-items: center; padding: 12px 0; }
+.cycle + .cycle { border-top: 1px solid var(--line); }
+.reset { text-align: right; font-variant-numeric: tabular-nums; }
+.reset small { display: block; }
+.countdown { color: var(--accent); min-width: 10ch; font-weight: 600; }
+nav { display: flex; gap: 4px; flex-wrap: wrap; margin-block: 20px 12px; }
+nav button { background: transparent; border-color: transparent; }
+nav button[aria-pressed="true"] { border-color: var(--line); font-weight: 650; color: var(--ink); }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; }
+.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.metrics.overview { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.metric { padding: 15px 16px; min-width: 0; }
+.metric strong { display: block; font-size: clamp(1.2rem, 2.6vw, 1.75rem); overflow-wrap: anywhere; margin-block: 4px 0; letter-spacing: -.035em; }
+.section-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 14px 16px; }
+.scroller { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; text-align: left; font-size: .94rem; }
+th, td { padding: 10px 16px; border-top: 1px solid var(--line); vertical-align: top; }
+th { background: var(--quiet); color: var(--muted); font-size: .85rem; font-weight: 560; }
+td.number, th.number { text-align: right; white-space: nowrap; }
+td.name { min-width: 140px; overflow-wrap: anywhere; }
+td.time { min-width: 160px; }
+td > small, td > span.secondary { display: block; margin-top: 2px; }
+td .secondary { color: var(--muted); }
+.empty { padding: 18px 16px; color: var(--muted); }
+summary { cursor: pointer; font-weight: 620; }
+details.panel { margin-top: 12px; }
+details.panel > summary { padding: 14px 16px; }
+details.panel > div { border-top: 1px solid var(--line); }
+.member-detail td { background: var(--quiet); }
+.member-detail .section-title { padding-inline: 0; }
+.member-detail table { border: 1px solid var(--line); }
+.member-detail td { background: var(--panel); }
+.config-meta { padding: 12px 16px; display: flex; gap: 12px 24px; flex-wrap: wrap; }
+.history-entry + .history-entry { border-top: 1px solid var(--line); }
+.history-entry > summary { padding: 12px 16px; color: var(--accent); }
+.history-entry .metrics { padding: 0 12px; margin-bottom: 10px; }
+.history-entry > div { padding-bottom: 6px; }
+[hidden] { display: none !important; }
+@media (max-width: 850px) {
+  .metrics.overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 650px) {
+  .wrap { width: calc(100% - 28px); }
+  main.wrap { margin-top: 24px; }
+  .cycle { grid-template-columns: 1fr auto; }
+  .cycle .window { grid-row: 2; grid-column: 1 / -1; }
+  .metrics { grid-template-columns: 1fr; gap: 6px; }
+  th, td { padding-inline: 12px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <span class="brand">Antigravity 家庭用量</span>
+    <form id="sign-in">
+      <label for="token">群组令牌</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+      <button class="primary" type="submit">登录</button>
+      <button type="button" id="sign-out" hidden>退出</button>
+    </form>
+  </div>
+</header>
+<main class="wrap">
+  <div class="heading">
+    <div>
+      <h1>每周用量</h1>
+      <p id="status" role="status">输入群组令牌查看家庭用量。</p>
+    </div>
+    <button type="button" id="refresh" hidden>刷新</button>
+  </div>
+  <div id="content" hidden>
+    <section id="cycles" class="panel cycles" aria-label="当前周期"></section>
+    <nav aria-label="配额池">
+      <button type="button" data-pool="overall" aria-pressed="true">总览</button>
+      <button type="button" data-pool="gemini" aria-pressed="false">Gemini Models</button>
+      <button type="button" data-pool="claude_gpt" aria-pressed="false">Claude &amp; GPT</button>
+    </nav>
+    <section id="metrics" class="metrics" aria-label="用量指标"></section>
+    <section id="members" class="panel" aria-label="成员用量"></section>
+    <details class="panel">
+      <summary>模型单价与周基准</summary>
+      <div id="pricing"></div>
+    </details>
+    <details class="panel" id="history">
+      <summary>历史周记录</summary>
+      <div id="history-list"></div>
+    </details>
+  </div>
+</main>
+<script>
+'use strict';
+
+const storageKey = 'agy-family-usage-token';
+const poolIds = ['gemini', 'claude_gpt'];
+const poolLabels = { gemini: 'Gemini Models', claude_gpt: 'Claude & GPT' };
+const em = '—';
+const usd = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD' });
+const cny = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' });
+const rate = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 8 });
+const integer = new Intl.NumberFormat('zh-CN');
+const localTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const byId = id => document.getElementById(id);
+let token = '';
+let selected = 'overall';
+let data;
+let authRequest = 0;
+let historyRequest = 0;
+
+function node(tag, text, className) {
+  const item = document.createElement(tag);
+  if (text != null) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+
+const money = (formatter, value) => value == null ? em : formatter.format(value);
+const pct = value => value == null ? em : rate.format(Math.round(value * 100) / 100) + '%';
+const date = value => value ? localTime.format(new Date(value)) : em;
+const utc = value => value ? value.replace('T', ' ').replace(/(\.\d+)?Z$/, ' UTC') : em;
+
+function savedToken(value) {
+  try {
+    if (value === undefined) return localStorage.getItem(storageKey) || '';
+    if (value) localStorage.setItem(storageKey, value);
+    else localStorage.removeItem(storageKey);
+  } catch {
+    return '';
+  }
+}
+
+async function read(endpoint, credential = token) {
+  let response;
+  try {
+    response = await fetch('/api/v1' + endpoint, {
+      headers: { Authorization: 'Bearer ' + credential }, cache: 'no-store'
+    });
+  } catch {
+    throw new Error('暂时无法连接服务器。');
+  }
+  if (response.status === 401) throw new Error('群组令牌无效。');
+  if (!response.ok) throw new Error('请求失败（HTTP ' + response.status + '）。');
+  return response.json();
+}
+
+function status(text, error = false) {
+  const line = byId('status');
+  line.textContent = text;
+  line.classList.toggle('error', error);
+}
+
+async function connect(candidate) {
+  const request = ++authRequest;
+  byId('refresh').disabled = true;
+  status('正在读取用量…');
+  try {
+    const result = await read('/summary', candidate);
+    if (request !== authRequest) return;
+    token = candidate;
+    savedToken(token);
+    byId('token').value = '';
+    data = result;
+    byId('content').hidden = byId('refresh').hidden = byId('sign-out').hidden = false;
+    status('摘要更新于 ' + date(data.summary.generated_at));
+    render();
+  } catch (error) {
+    if (request === authRequest) status(error.message, true);
+  } finally {
+    if (request === authRequest) byId('refresh').disabled = false;
+  }
+}
+
+function render() {
+  const summary = data.summary;
+  byId('cycles').replaceChildren(...(selected === 'overall' ? poolIds : [selected]).map(id => {
+    const pool = summary.pools[id];
+    const row = node('div', null, 'cycle');
+    const reset = node('div', null, 'reset');
+    if (pool.next_reset_at) {
+      const countdown = node('strong', '', 'countdown');
+      countdown.dataset.reset = pool.next_reset_at;
+      reset.append(countdown, node('small', '本地 ' + date(pool.next_reset_at)));
+    }
+    row.append(node('strong', poolLabels[id]), node('span', pool.cycle_id
+      ? utc(pool.last_reset_at) + ' — ' + utc(pool.next_reset_at) : '等待首次周配额报告', 'window muted'), reset);
+    return row;
+  }));
+  updateCountdowns();
+  const metrics = selected === 'overall'
+    ? overallCards(summary)
+    : poolCards(summary.pools[selected]);
+  byId('metrics').classList.toggle('overview', selected === 'overall');
+  byId('metrics').replaceChildren(...metrics);
+  const pool = summary.pools[selected];
+  const rows = selected === 'overall' ? summary.overall.members : pool.members;
+  byId('members').replaceChildren(
+    heading('成员用量', rows.length + ' 人'),
+    memberTable(rows, selected === 'overall', summary.pools),
+  );
+  byId('pricing').replaceChildren(...pricing(data.pricing_config));
+  if (byId('history').open) loadHistory();
+}
+
+function updateCountdowns() {
+  document.querySelectorAll('[data-reset]').forEach(item => {
+    const minutes = Math.ceil((Date.parse(item.dataset.reset) - Date.now()) / 60000);
+    const minutesLeft = Math.max(minutes, 0);
+    const days = Math.floor(minutesLeft / 1440);
+    const hours = Math.floor((minutesLeft % 1440) / 60);
+    const minuteText = minutesLeft % 60 + ' 分钟';
+    const remaining = days ? days + ' 天 ' + hours + ' 小时' : hours ? hours + ' 小时 ' + minuteText : minuteText;
+    item.textContent = minutes > 0 ? '距重置 ' + remaining : '等待新周期';
+  });
+}
+
+function heading(text, aside) {
+  const row = node('div', null, 'section-title');
+  row.append(node('h2', text));
+  if (aside) row.append(node('small', aside));
+  return row;
+}
+
+function card(label, primary, secondary) {
+  const card = node('div', null, 'metric panel');
+  card.append(node('span', label, 'muted'), node('strong', primary), node('small', secondary));
+  return card;
+}
+
+function poolCards(pool) {
+  return [
+    card('官方周用量', pct(pool.official_consumed_pct), '周基准 ' + usd.format(pool.benchmark_usd)),
+    card('已追踪 API 价值', usd.format(pool.tracked_cost_usd), cny.format(pool.tracked_cost_cny) + ' · 周基准 ' + pct(pool.tracked_benchmark_pct)),
+    card('未归因用量', pct(pool.unattributed_pct), pool.unattributed_cost_usd == null ? em
+      : usd.format(pool.unattributed_cost_usd) + ' / ' + cny.format(pool.unattributed_cost_cny)),
+  ];
+}
+
+function overallCards(summary) {
+  const all = summary.overall;
+  const pools = summary.pools;
+  const metric = (id, key) => poolLabels[id] + ' ' + pct(pools[id][key]);
+  return [
+    card('已追踪 API 价值', usd.format(all.tracked_cost_usd), cny.format(all.tracked_cost_cny)),
+    card('合计周基准占比', all.combined_benchmark_usd ? pct(all.combined_benchmark_pct) : em,
+      all.combined_benchmark_usd ? usd.format(all.combined_benchmark_usd) : '等待首次周配额报告'),
+    card('官方周用量', metric('gemini', 'official_consumed_pct'), metric('claude_gpt', 'official_consumed_pct')),
+    card('未归因用量', metric('gemini', 'unattributed_pct'), metric('claude_gpt', 'unattributed_pct')),
+  ];
+}
+
+function table(columns) {
+  const scroll = node('div', null, 'scroller');
+  const grid = node('table');
+  const header = grid.createTHead().insertRow();
+  for (const [label, align] of columns) {
+    const cell = node('th', label, align);
+    cell.scope = 'col';
+    header.append(cell);
+  }
+  scroll.append(grid);
+  return [scroll, grid.createTBody()];
+}
+
+function cell(row, value, className, detail) {
+  const td = node('td', value instanceof Node ? null : value, className);
+  if (value instanceof Node) td.append(value);
+  if (detail) td.append(node('small', detail));
+  row.append(td);
+  return td;
+}
+
+function memberTable(members, overall, pools) {
+  if (!members.length) return node('p', '本周期暂无成员用量。', 'empty');
+  const [scroll, body] = table([
+    ['成员'], ['API USD', 'number'], ['API CNY', 'number'],
+    ['周基准占比', 'number'],
+    ['归一化份额', 'number'], ['最近活跃'],
+  ]);
+  for (const member of members) {
+    const row = body.insertRow();
+    const groups = overall
+      ? poolIds.map(id => [poolLabels[id], pools[id].members.find(item => item.member_id === member.member_id)?.by_model || []])
+      : [['模型明细', member.by_model]];
+    const hasModels = groups.some(([, models]) => models.length);
+    const name = member.display_name || member.member_id;
+    const detailRow = hasModels ? body.insertRow() : null;
+    if (detailRow) {
+      detailRow.className = 'member-detail';
+      detailRow.hidden = true;
+      const detail = cell(detailRow);
+      detail.colSpan = 6;
+      for (const [label, models] of groups) {
+        if (!models.length) continue;
+        detail.append(heading(label), modelTable(models));
+      }
+      const toggle = node('button', name);
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.addEventListener('click', () => {
+        detailRow.hidden = !detailRow.hidden;
+        toggle.setAttribute('aria-expanded', String(!detailRow.hidden));
+      });
+      cell(row, toggle, 'name');
+    } else {
+      cell(row, name, 'name');
+    }
+    cell(row, usd.format(overall ? member.total_cost_usd : member.cost_usd), 'number');
+    cell(row, cny.format(overall ? member.total_cost_cny : member.cost_cny), 'number');
+    for (const key of ['benchmark_pct', 'normalized_share_pct']) {
+      if (overall) {
+        const shares = cell(row, null, 'number');
+        for (const id of poolIds) {
+          const share = member.by_pool[id];
+          if (share) shares.append(node('span', poolLabels[id] + ' ' + pct(share[key]), 'secondary'));
+        }
+      } else {
+        cell(row, pct(member[key]), 'number');
+      }
+    }
+    cell(row, date(member.last_active_at), 'time', member.last_sync_at ? '同步 ' + date(member.last_sync_at) : '');
+  }
+  return scroll;
+}
+
+function modelTable(models) {
+  const [scroll, body] = table([
+    ['模型及费率规则'], ['输入', 'number'], ['缓存读取', 'number'],
+    ['输出', 'number'], ['API USD', 'number'], ['API CNY', 'number'],
+  ]);
+  for (const model of models) {
+    const row = body.insertRow();
+    cell(row, model.model_name || 'Auto', 'name', model.pricing_profile_key);
+    for (const key of ['input_tokens', 'cache_read_tokens', 'output_tokens']) {
+      cell(row, integer.format(model[key]), 'number');
+    }
+    cell(row, money(usd, model.cost_usd), 'number');
+    cell(row, money(cny, model.cost_cny), 'number');
+  }
+  return scroll;
+}
+
+function pricing(config) {
+  const meta = node('div', null, 'config-meta');
+  const labels = [
+    config.plan_hint, '美元兑人民币 ' + rate.format(config.usd_to_cny),
+    ...poolIds.map(id => poolLabels[id] + ' 周基准 ' + usd.format(config.weekly_quota_usd[id])),
+    '版本 ' + config.version,
+  ];
+  meta.append(...labels.filter(Boolean).map(label => node('span', label)));
+  const [scroll, body] = table([
+    ['模型价格规则'], ['配额池'], ['输入 USD / 百万', 'number'],
+    ['缓存读取 USD / 百万', 'number'], ['输出 USD / 百万', 'number'],
+  ]);
+  for (const model of config.models) {
+    const row = body.insertRow();
+    cell(row, model.label, 'name', model.key + (model.patterns.length ? ' · ' + model.patterns.join('、') : ''));
+    cell(row, poolLabels[model.pool_id]);
+    for (const key of ['input_per_1m', 'cache_read_per_1m', 'output_per_1m']) {
+      cell(row, rate.format(model[key]), 'number');
+    }
+  }
+  return [meta, scroll];
+}
+
+async function loadHistory() {
+  const list = byId('history-list');
+  const request = ++historyRequest;
+  list.replaceChildren(node('p', '正在读取历史记录…', 'empty'));
+  try {
+    const result = await read('/history?limit=52' + (selected === 'overall' ? '' : '&pool=' + selected));
+    if (request !== historyRequest) return;
+    list.replaceChildren(...result.cycles.map(historyEntry));
+    if (!result.cycles.length) list.append(node('p', '暂无已归档周期。', 'empty'));
+  } catch (error) {
+    if (request === historyRequest) list.replaceChildren(node('p', error.message, 'empty error'));
+  }
+}
+
+function historyEntry(cycle) {
+  const entry = node('details', null, 'history-entry');
+  const title = poolLabels[cycle.pool_id] + ' · ' + cycle.last_reset_at.slice(0, 10)
+    + ' 至 ' + cycle.next_reset_at.slice(0, 10) + ' UTC';
+  const content = node('div');
+  entry.append(node('summary', title), content);
+  let requested = false;
+  entry.addEventListener('toggle', async () => {
+    if (!entry.open || requested) return;
+    requested = true;
+    content.replaceChildren(node('p', '正在读取周期明细…', 'empty'));
+    try {
+      const detail = await read('/history/' + cycle.cycle_id);
+      const cards = node('div', null, 'metrics');
+      cards.append(...poolCards(detail));
+      content.replaceChildren(cards, memberTable(detail.members, false));
+    } catch (error) {
+      requested = false;
+      content.replaceChildren(node('p', error.message, 'empty error'));
+    }
+  });
+  return entry;
+}
+
+byId('sign-in').addEventListener('submit', event => {
+  event.preventDefault();
+  const candidate = byId('token').value.trim();
+  if (candidate) connect(candidate);
+});
+byId('sign-out').addEventListener('click', () => {
+  ++authRequest;
+  ++historyRequest;
+  token = '';
+  data = undefined;
+  savedToken('');
+  byId('token').value = '';
+  byId('history').open = false;
+  for (const id of ['cycles', 'metrics', 'members', 'pricing', 'history-list']) byId(id).replaceChildren();
+  byId('content').hidden = byId('refresh').hidden = byId('sign-out').hidden = true;
+  status('输入群组令牌查看家庭用量。');
+  byId('token').focus();
+});
+byId('refresh').addEventListener('click', () => connect(token));
+document.querySelectorAll('nav button').forEach(button => button.addEventListener('click', () => {
+  selected = button.dataset.pool;
+  document.querySelectorAll('nav button').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+  render();
+}));
+byId('history').addEventListener('toggle', () => {
+  if (byId('history').open && token) loadHistory();
+});
+setInterval(updateCountdowns, 15000);
+const saved = savedToken();
+if (saved) connect(saved);
+</script>
+</body>
+</html>
