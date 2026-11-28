@@ -124,6 +124,27 @@ export function writeOutbox(dataDir, events) {
   writeAtomic(join(dataDir, 'outbox.jsonl'), lines.join(''));
 }
 
+function ownerIsAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err.code === 'EPERM') return true;
+    if (err.code === 'ESRCH') return false;
+    throw err;
+  }
+}
+
+export function lockIsHeld(dataDir, name) {
+  try {
+    return ownerIsAlive(Number(readlinkSync(join(dataDir, name)).match(/^(\d+):/)?.[1]));
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'EINVAL') return false;
+    throw err;
+  }
+}
+
 // Symlink creation publishes the owner and acquires the lock in one operation.
 export function acquireLock(dataDir, name) {
   ensureDir(dataDir);
@@ -153,17 +174,7 @@ export function acquireLock(dataDir, name) {
           if (!(err instanceof SyntaxError)) throw err;
         }
       }
-      if (pid > 0) {
-        try {
-          process.kill(pid, 0);
-          return null;
-        } catch (err) {
-          if (err.code === 'EPERM') return null;
-          if (err.code !== 'ESRCH') throw err;
-        }
-      } else if (Date.now() - stat.mtimeMs < 30_000) {
-        return null;
-      }
+      if (ownerIsAlive(pid) || (!pid && Date.now() - stat.mtimeMs < 30_000)) return null;
       if (lstatSync(path).ino === stat.ino) removeFile(path);
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;

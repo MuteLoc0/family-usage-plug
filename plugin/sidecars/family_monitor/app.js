@@ -57,9 +57,9 @@ function renderStatus() {
   const status = $('sync-state');
   const lastSync = sync.lastSyncAt ? ` · 上次同步 ${date(sync.lastSyncAt)}` : '';
   let [text, kind] = ['等待同步', 'idle'];
-  if (refreshing) text = '正在同步';
-  else if (!configured) text = '待配置';
+  if (!configured) text = '待配置';
   else if (!config.enabled) text = '同步已暂停';
+  else if (refreshing || sync.inProgress) text = '正在同步';
   else if (sync.lastError) [text, kind] = ['上次同步失败', 'error'];
   else if (sync.lastSyncAt) [text, kind] = ['已同步', 'success'];
   status.textContent = text + lastSync;

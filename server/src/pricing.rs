@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -115,7 +115,7 @@ impl PricingConfig {
     pub fn resolve(&self, model_name: &str) -> &Model {
         let raw = model_name.trim().to_lowercase();
         if !raw.is_empty() && raw != "auto" {
-            for profile in &self.models[..self.models.len() - 1] {
+            for profile in self.models.iter().filter(|model| model.key != "default") {
                 if raw == profile.key.to_lowercase()
                     || profile
                         .patterns
@@ -126,8 +126,11 @@ impl PricingConfig {
                 }
             }
         }
-        // Seeding and config updates always install the fallback as the last rule.
-        self.models.last().unwrap()
+        static FALLBACK: LazyLock<Model> = LazyLock::new(default_model);
+        self.models
+            .iter()
+            .find(|model| model.key == "default")
+            .unwrap_or(&FALLBACK)
     }
 
     pub fn apply(&mut self, patch: ConfigPatch, now: i64) -> Result<(), String> {
@@ -346,7 +349,7 @@ mod tests {
 
     #[test]
     fn resolves_order_and_calculates_each_token_rate() {
-        let config = PricingConfig::seed(
+        let mut config = PricingConfig::seed(
             7.25,
             QuotaBudget {
                 gemini: 120.0,
@@ -368,5 +371,7 @@ mod tests {
         assert_eq!(config.resolve("auto").key, "default");
         assert_eq!(config.resolve("").key, "default");
         assert_eq!(config.resolve("unknown").key, "default");
+        config.models.clear();
+        assert_eq!(config.resolve("unknown").output_per_1m, 10.0);
     }
 }

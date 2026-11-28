@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { processHookEvent } from '../hooks/tracker.mjs';
 import { normalizeServerUrl, saveConfig, testServerConnection } from '../shared/config.mjs';
 import { hashConversationId, identityFromUserStatus, resolveMember } from '../shared/identity.mjs';
 import { DEFAULT_PRICING_CONFIG, computeTokenCost, loadPricingConfig, resolvePricingProfile } from '../shared/pricing.mjs';
@@ -396,7 +397,7 @@ test('hooks debounce a detached SessionStart sync and throttle PostInvocation an
   await saveConfig(dataDir, { serverUrl: address, groupToken: token });
   const run = async (hookEventName) => {
     const timer = performance.now();
-    const { result } = launch('./hooks/run.sh', [], env, JSON.stringify({ hookEventName }));
+    const { result } = launch('./hooks/run.sh', [hookEventName], env, '{}');
     assert.deepEqual(await result, { code: 0, stdout: '{}\n', stderr: '' });
     assert.ok(performance.now() - timer < 1400, 'hook must exit without waiting for the remote response');
   };
@@ -429,6 +430,28 @@ test('hooks debounce a detached SessionStart sync and throttle PostInvocation an
   assert.deepEqual(resolveAppDataDirs({ ...env, ANTIGRAVITY_APP_DATA_DIR: custom }), []);
   assert.equal(resolveDataDir({ HOME: env.HOME, ANTIGRAVITY_APP_DATA_DIR: cli }),
     join(ide, 'agy_family_usage'));
+});
+
+test('non-startup hooks reuse fresh local quota and bound stalled LS calls', async (t) => {
+  const { dataDir, env } = workspace(t);
+  const now = Date.now();
+  let calls = 0;
+  let stalled = false;
+  env.ANTIGRAVITY_LS_ADDRESS = await jsonServer(t, (req, _, json) => {
+    calls++;
+    if (stalled) return;
+    return json(req.url.endsWith('/GetUserStatus') ? { userStatus: account } : quotaResponse(now));
+  });
+  await processHookEvent({}, { env, eventName: 'SessionStart', now: () => now });
+  assert.equal(calls, 2);
+  assert.equal(readJson(join(dataDir, 'weekly_quota.json')).snapshots.gemini.remaining_fraction, 0.4);
+  await processHookEvent({}, { env, eventName: 'PreInvocation', now: () => now + 10_000 });
+  assert.equal(calls, 2);
+  stalled = true;
+  const start = performance.now();
+  await processHookEvent({}, { env, eventName: 'Stop', now: () => now + 31_000 });
+  assert.equal(calls, 4);
+  assert.ok(performance.now() - start < 1300, 'local RPC must leave time within the 3 second hook budget');
 });
 
 test('sync lock recovers from a stale PID', (t) => {

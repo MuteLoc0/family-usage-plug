@@ -105,7 +105,14 @@ pub fn detail(db: &Connection, id: i64, pricing: &PricingConfig) -> Result<Detai
         return Err(db::Error::NotFound);
     }
     if let Some(stored) = stored(db, id)? {
-        return Ok(stored.detail);
+        let mut detail = stored.detail;
+        if let Some(path) = cycle.json_path {
+            detail.archive_json_path = path;
+        }
+        if let Some(path) = cycle.md_path {
+            detail.archive_md_path = path;
+        }
+        return Ok(detail);
     }
     Ok(Detail {
         pool: summary::for_cycle(db, &cycle, pricing)?,

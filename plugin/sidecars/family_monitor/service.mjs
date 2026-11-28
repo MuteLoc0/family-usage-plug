@@ -1,5 +1,5 @@
 import { isConfigured, loadConfig, normalizeServerUrl, saveConfig, testServerConnection } from '../../shared/config.mjs';
-import { resolveDataDir } from '../../shared/store.mjs';
+import { lockIsHeld, resolveDataDir } from '../../shared/store.mjs';
 import {
   clientView, getHistory, getHistoryDetail, syncNow, updateServerPricing, updateServerQuotaBudget,
 } from '../../shared/sync_client.mjs';
@@ -29,7 +29,8 @@ export function createFamilyService({ env = process.env, dataDir = resolveDataDi
     },
     state() {
       armTimer();
-      return clientView(dataDir);
+      const view = clientView(dataDir);
+      return { ...view, sync: { ...view.sync, inProgress: lockIsHeld(dataDir, 'sync.lock') } };
     },
     refresh: () => sync({ force: true, reason: 'manual' }),
     history: (data) => getHistory(dataDir, data),

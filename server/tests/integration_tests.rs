@@ -618,7 +618,11 @@ fn early_reset_truncates_archive_and_splits_new_and_existing_events_at_boundary(
 #[test]
 fn a_multi_week_gap_starts_a_full_week_and_ignores_gap_events() {
     let server = Server::new();
-    let first = server.sync("Alice", vec![gemini(BEFORE, RESET, 0.6, 2)], vec![]);
+    let first = server.sync(
+        "Alice",
+        vec![gemini(BEFORE, RESET, 0.6, 2)],
+        vec![event(1, "2026-12-05T07:00:00Z", 1_000_000)],
+    );
     let response = server.sync(
         "Alice",
         vec![gemini(
@@ -634,7 +638,9 @@ fn a_multi_week_gap_starts_a_full_week_and_ignores_gap_events() {
     );
     assert_eq!(response["ingest"]["out_of_range_events"], 1);
     assert_eq!(pool(&response)["last_reset_at"], "2026-12-17T07:00:00Z");
-    assert_eq!(history(&server, cycle_id(&first))["next_reset_at"], RESET);
+    let closing = history(&server, cycle_id(&first));
+    assert_eq!(closing["next_reset_at"], RESET);
+    close_to(&closing["tracked_cost_usd"], 0.0);
     close_to(&pool(&response)["tracked_cost_usd"], 30.0);
 }
 

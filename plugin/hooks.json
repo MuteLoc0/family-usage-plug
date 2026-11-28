@@ -1,8 +1,8 @@
 {
   "family-usage-tracker": {
-    "SessionStart": [{ "type": "command", "command": "./hooks/run.sh", "timeout": 3 }],
-    "PreInvocation": [{ "type": "command", "command": "./hooks/run.sh", "timeout": 3 }],
-    "PostInvocation": [{ "type": "command", "command": "./hooks/run.sh", "timeout": 3 }],
-    "Stop": [{ "type": "command", "command": "./hooks/run.sh", "timeout": 3 }]
+    "SessionStart": [{ "type": "command", "command": "./hooks/run.sh SessionStart", "timeout": 3 }],
+    "PreInvocation": [{ "type": "command", "command": "./hooks/run.sh PreInvocation", "timeout": 3 }],
+    "PostInvocation": [{ "type": "command", "command": "./hooks/run.sh PostInvocation", "timeout": 3 }],
+    "Stop": [{ "type": "command", "command": "./hooks/run.sh Stop", "timeout": 3 }]
   }
 }

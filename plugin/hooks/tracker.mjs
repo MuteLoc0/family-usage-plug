@@ -6,13 +6,17 @@ import { collectLocal, scheduleDetachedSync } from '../shared/sync_client.mjs';
 
 const HOOKS = ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'];
 
-export async function processHookEvent(payload, { env = process.env, now = Date.now } = {}) {
-  if (!HOOKS.includes(payload?.hookEventName)) return {};
+export async function processHookEvent(payload, { env = process.env, now = Date.now, eventName } = {}) {
+  const hook = eventName || payload?.hookEventName || payload?.hook_event_name;
+  if (!HOOKS.includes(hook)) return {};
+  if (!env.AGY_FAMILY_CLIENT_KIND && /(?:^|\/)antigravity-cli\//.test(payload?.transcriptPath || '')) {
+    env = { ...env, AGY_FAMILY_CLIENT_KIND: 'cli' };
+  }
   const nowMs = now();
   const dataDir = resolveDataDir(env);
   const config = loadConfig(dataDir);
   if (!config.enabled) return {};
-  const startup = payload.hookEventName === 'SessionStart';
+  const startup = hook === 'SessionStart';
   const observation = await readLocalObservation({ dataDir, env, nowMs, startup });
   try {
     await withStateLock(dataDir, () => {
@@ -38,7 +42,7 @@ async function main() {
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     const input = Buffer.concat(chunks).toString('utf8').trim();
-    if (input) await processHookEvent(JSON.parse(input));
+    await processHookEvent(input ? JSON.parse(input) : {}, { eventName: process.argv[2] });
   } catch {
     // Lifecycle hooks always return a successful, empty hook response.
   }

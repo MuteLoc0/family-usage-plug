@@ -109,7 +109,8 @@ function scanFile(file, old, { pricing, aliases, floors, scope, deadline, byteLi
     if (resume && old.complete && old.size === stat.size) return old;
 
     let offset = resume ? old.offset : 0;
-    let model = resume ? old.model : '';
+    const hint = modelLabel(modelHint);
+    let model = hint && hint.toLowerCase() !== 'auto' ? hint : resume ? old.model : '';
     let position = offset;
     let pending = [];
     const buffer = Buffer.allocUnsafe(BUFFER_BYTES);
@@ -125,7 +126,7 @@ function scanFile(file, old, { pricing, aliases, floors, scope, deadline, byteLi
       const rawModel = modelLabel(step?.model);
       if (rawModel && rawModel.toLowerCase() !== 'auto') model = rawModel;
       if (!step || !TOKEN_FIELDS.some((field) => tokenCount(step[field]) > 0)) return;
-      const selected = rawModel && rawModel.toLowerCase() !== 'auto' ? rawModel : model || modelLabel(modelHint);
+      const selected = rawModel && rawModel.toLowerCase() !== 'auto' ? rawModel : model;
       const event = priceEvent({
         conv_id_hash: hash,
         step_index: step.step_index,

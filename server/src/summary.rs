@@ -234,14 +234,18 @@ pub fn for_cycle(db: &Connection, cycle: &Cycle, pricing: &PricingConfig) -> Res
     summary.official_consumed_pct = cycle.remaining.map(|remaining| (1.0 - remaining) * 100.0);
     summary.official_snapshot_at = cycle.observed.map(utc);
 
+    // Events can arrive while the client's last quota snapshot is several weeks old.
+    // Once a gap is known, events in that gap belong to neither weekly summary.
+    let end = cycle.archived_at.map(|_| cycle.next);
     let mut stmt = db.prepare_cached(
         "SELECT member_id, display_name, last_sync_at_ms FROM members WHERE member_id IN (
              SELECT member_id FROM cycle_reset_reports WHERE cycle_id = ?1
              UNION SELECT member_id FROM usage_events WHERE cycle_id = ?1
+                    AND (?2 IS NULL OR occurred_at_ms < ?2)
          )",
     )?;
     let mut members = BTreeMap::new();
-    let mut rows = stmt.query([cycle.id])?;
+    let mut rows = stmt.query(params![cycle.id, end])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let member = MemberSummary {
@@ -268,9 +272,10 @@ pub fn for_cycle(db: &Connection, cycle: &Cycle, pricing: &PricingConfig) -> Res
     let mut stmt = db.prepare_cached(
         "SELECT member_id, model_name, sum(input_tokens), sum(cache_read_tokens), sum(output_tokens),
                 sum(client_cost_usd), count(*), max(occurred_at_ms)
-         FROM usage_events WHERE cycle_id = ?1 GROUP BY member_id, model_name",
+         FROM usage_events WHERE cycle_id = ?1 AND (?2 IS NULL OR occurred_at_ms < ?2)
+         GROUP BY member_id, model_name",
     )?;
-    let mut rows = stmt.query(params![cycle.id])?;
+    let mut rows = stmt.query(params![cycle.id, end])?;
     while let Some(row) = rows.next()? {
         let member_id: String = row.get(0)?;
         let name: String = row.get(1)?;
