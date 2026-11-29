@@ -13,7 +13,7 @@ This document is the single source of truth shared between the **Rust Server (`s
    - `claude_gpt` — `"Claude & GPT"` (`3p-weekly`)
    - Verified against Antigravity LS RPC (`RetrieveUserQuotaSummary`): each pool can have a distinct `resetTime` (rolling 7-day window per pool). Therefore, weekly cycles, official remaining fractions, weekly USD benchmarks, consensus reset times, and archives are maintained **per pool**, plus a combined family overview across active pools.
 4. **Strict UTC Everywhere Internally**: All timestamps in client collection, JSON payloads, SQLite storage, and cycle boundary checks MUST be UTC (RFC3339 `...Z` in JSON, `i64` UTC epoch milliseconds in SQLite). Local timezone formatting happens strictly in UI and CLI display layers.
-5. **Privacy Hard Constraint**: Never upload conversation text, prompts, assistant outputs, local file paths, workspace paths, or raw email addresses. Only member identity (`member_id`, Antigravity `userStatus.name` as `display_name` — unmasked since this plugin is for trusted family members — with optional custom nickname override), hashed conversation IDs (`conv_id_hash`), model names, token counts, API-equivalent costs, and quota metadata are transmitted.
+5. **Privacy Hard Constraint**: Never upload conversation text, prompts, assistant outputs, local file paths, workspace paths, or raw email addresses. Only member identity (`member_id`, sanitized Antigravity `userStatus.name` as `display_name`), hashed conversation IDs (`conv_id_hash`), model names, token counts, API-equivalent costs, and quota metadata are transmitted.
 6. **Model API Pricing Synchronization & Server-Local Config APIs**:
    - Server holds the authoritative **Model API Pricing Table** (`models[]`, `usd_to_cny`) and **Weekly Quota USD Benchmarks** (`weekly_quota_usd: { gemini, claude_gpt }`, default `120.0` each for Google AI Pro).
    - Server exposes dedicated write endpoints (`PUT /api/v1/config/pricing`, `PUT /api/v1/config/quota-budget`, and unified `PUT /api/v1/config`) restricted to **direct server-local loopback requests** (`127.0.0.1` / `::1`, rejecting non-loopback peers and requests carrying reverse-proxy forwarding headers with `403 Forbidden`). Client plugins (Sidecar / CLI / MCP) display pricing and benchmarks strictly read-only.
@@ -85,11 +85,13 @@ family-usage-plug/
 
 `models` is an **ordered array** evaluated top-to-bottom (specific profiles like `gemini-4-neon` and `claude-opus` MUST precede generic rules; `default` MUST be last).
 
+The default table uses the December 1, 2026 standard rates for Gemini 4 Carbon and Argon, with an exchange rate of 6.66 CNY per USD. [Gemini Developer API pricing](https://aistudio.google.com/docs/pricing#gemini-4-carbon)
+
 ```json
 {
   "version": 1,
-  "updated_at": "2026-11-28T00:00:00Z",
-  "usd_to_cny": 7.25,
+  "updated_at": "2026-11-30T00:00:00Z",
+  "usd_to_cny": 6.66,
   "plan_hint": "Google AI Pro",
   "weekly_quota_usd": {
     "gemini": 120.0,
@@ -97,6 +99,24 @@ family-usage-plug/
   },
   "reset_tolerance_sec": 600,
   "models": [
+    {
+      "key": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon",
+      "pool_id": "gemini",
+      "patterns": ["carbon"],
+      "input_per_1m": 4.0,
+      "cache_read_per_1m": 0.2,
+      "output_per_1m": 20.0
+    },
+    {
+      "key": "gemini-4-argon",
+      "label": "Gemini 4 Argon",
+      "pool_id": "gemini",
+      "patterns": ["argon"],
+      "input_per_1m": 4.0,
+      "cache_read_per_1m": 0.2,
+      "output_per_1m": 20.0
+    },
     {
       "key": "gemini-4-neon",
       "label": "Gemini 4 Neon",
@@ -107,48 +127,66 @@ family-usage-plug/
       "output_per_1m": 15.0
     },
     {
-      "key": "gemini-pro",
-      "label": "Gemini Pro / Hydrogen / Argon",
+      "key": "gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen",
       "pool_id": "gemini",
-      "patterns": ["pro", "hydrogen", "argon", "carbon", "ultra", "gemini-3", "gemini-4", "gemini-2.5-pro"],
-      "input_per_1m": 1.25,
-      "cache_read_per_1m": 0.125,
-      "output_per_1m": 10.0
+      "patterns": ["hydrogen"],
+      "input_per_1m": 1.5,
+      "cache_read_per_1m": 0.075,
+      "output_per_1m": 7.5
+    },
+    {
+      "key": "gemini-3.8-flash",
+      "label": "Gemini 3.8 / 3.6 Flash",
+      "pool_id": "gemini",
+      "patterns": ["3.8-flash", "3.8 flash", "3.6-flash", "3.6 flash"],
+      "input_per_1m": 0.75,
+      "cache_read_per_1m": 0.075,
+      "output_per_1m": 3.75
+    },
+    {
+      "key": "gemini-pro",
+      "label": "Gemini 3.1 / 2.5 Pro",
+      "pool_id": "gemini",
+      "patterns": ["gemini-3.1-pro", "gemini-3", "gemini-2.5-pro", "pro", "ultra", "gemini-4"],
+      "input_per_1m": 2.0,
+      "cache_read_per_1m": 0.2,
+      "output_per_1m": 12.0
     },
     {
       "key": "gemini-flash",
       "label": "Gemini Flash",
       "pool_id": "gemini",
       "patterns": ["flash", "lite", "gemini-2.5-flash"],
-      "input_per_1m": 0.15,
-      "cache_read_per_1m": 0.015,
-      "output_per_1m": 0.60
+      "input_per_1m": 0.3,
+      "cache_read_per_1m": 0.03,
+      "output_per_1m": 2.5
     },
     {
       "key": "claude-opus",
-      "label": "Claude Opus",
+      "label": "Claude Opus 5.5",
       "pool_id": "claude_gpt",
       "patterns": ["opus"],
-      "input_per_1m": 15.0,
-      "cache_read_per_1m": 1.5,
-      "output_per_1m": 75.0
+      "input_per_1m": 4.0,
+      "cache_read_per_1m": 0.2,
+      "output_per_1m": 20.0
     },
     {
       "key": "claude-sonnet",
-      "label": "Claude Sonnet / Haiku",
+      "label": "Claude Sonnet 5.5 / Haiku",
       "pool_id": "claude_gpt",
       "patterns": ["claude", "sonnet", "haiku"],
-      "input_per_1m": 3.0,
-      "cache_read_per_1m": 0.30,
-      "output_per_1m": 15.0
+      "input_per_1m": 2.0,
+      "cache_read_per_1m": 0.1,
+      "output_per_1m": 10.0
     },
     {
       "key": "gpt",
       "label": "GPT / o-series / Codex",
       "pool_id": "claude_gpt",
       "patterns": ["gpt", "o1", "o3", "o4", "codex"],
-      "input_per_1m": 2.5,
-      "cache_read_per_1m": 0.25,
+      "input_per_1m": 2.0,
+      "cache_read_per_1m": 0.1,
       "output_per_1m": 10.0
     },
     {
@@ -156,9 +194,9 @@ family-usage-plug/
       "label": "Default (Auto)",
       "pool_id": "gemini",
       "patterns": [],
-      "input_per_1m": 1.25,
-      "cache_read_per_1m": 0.125,
-      "output_per_1m": 10.0
+      "input_per_1m": 1.5,
+      "cache_read_per_1m": 0.075,
+      "output_per_1m": 7.5
     }
   ]
 }
@@ -176,7 +214,8 @@ Given `input_tokens`, `cache_read_tokens`, `output_tokens` (>= 0) and resolved m
 Model matching rule:
 1. Lowercase and trim `model_name`. If empty or `"auto"`, select `default` profile.
 2. Iterate `models` in order (skipping `default`):
-   - Match if `raw == model.key.to_lowercase()`, OR any `pattern` in `model.patterns` is a substring of `raw`.
+   - Match the lowercased profile key or any case-insensitive substring in `model.patterns`.
+   - The exact Antigravity identifier `gemini-pro-orchestrator` also matches the `gemini-4-carbon` profile. The `-neon` and `-argon` variants match their respective model patterns. [Antigravity model identifiers](https://antigravity.google/docs/models?app=antigravity)
 3. Fallback to `default` (or hardcoded default if absent).
 
 ---
@@ -294,7 +333,7 @@ Returns `200 OK`:
 ```json
 {
   "generated_at": "2026-11-28T15:30:01Z",
-  "usd_to_cny": 7.25,
+  "usd_to_cny": 6.66,
   "pools": {
     "gemini": {
       "pool_id": "gemini",
@@ -309,11 +348,11 @@ Returns `200 OK`:
       "official_consumed_pct": 54.115498,
       "official_snapshot_at": "2026-11-28T15:29:58Z",
       "tracked_cost_usd": 52.40,
-      "tracked_cost_cny": 379.90,
+      "tracked_cost_cny": 348.984,
       "tracked_benchmark_pct": 43.6667,
       "unattributed_pct": 10.4488,
       "unattributed_cost_usd": 12.5386,
-      "unattributed_cost_cny": 90.9046,
+      "unattributed_cost_cny": 83.5071,
       "implied_full_usd": 96.83,
       "total_input_tokens": 1200000,
       "total_cache_read_tokens": 24000000,
@@ -323,7 +362,7 @@ Returns `200 OK`:
           "member_id": "usr_a1b2c3d4e5f60718",
           "display_name": "Alice",
           "cost_usd": 31.44,
-          "cost_cny": 227.94,
+          "cost_cny": 209.3904,
           "client_reported_cost_usd": 31.44,
           "benchmark_pct": 26.20,
           "normalized_share_pct": 32.4693,
@@ -345,7 +384,7 @@ Returns `200 OK`:
               "cache_read_tokens": 14000000,
               "output_tokens": 270000,
               "cost_usd": 31.44,
-              "cost_cny": 227.94
+              "cost_cny": 209.3904
             }
           ]
         }
@@ -361,7 +400,7 @@ Returns `200 OK`:
           "cache_read_tokens": 24000000,
           "output_tokens": 450000,
           "cost_usd": 52.40,
-          "cost_cny": 379.90
+          "cost_cny": 348.984
         }
       ]
     },
@@ -369,7 +408,7 @@ Returns `200 OK`:
   },
   "overall": {
     "tracked_cost_usd": 74.90,
-    "tracked_cost_cny": 543.025,
+    "tracked_cost_cny": 498.834,
     "combined_benchmark_usd": 240.0,
     "combined_benchmark_pct": 31.2083,
     "members": [
@@ -377,21 +416,21 @@ Returns `200 OK`:
         "member_id": "usr_a1b2c3d4e5f60718",
         "display_name": "Alice",
         "total_cost_usd": 45.0,
-        "total_cost_cny": 326.25,
+        "total_cost_cny": 299.70,
         "relative_share_pct": 60.08,
         "last_active_at": "2026-11-28T15:28:10Z",
         "last_sync_at": "2026-11-28T15:30:01Z",
         "by_pool": {
           "gemini": {
             "cost_usd": 31.44,
-            "cost_cny": 227.94,
+            "cost_cny": 209.3904,
             "benchmark_pct": 26.20,
             "relative_share_pct": 60.0,
             "normalized_share_pct": 32.4693
           },
           "claude_gpt": {
             "cost_usd": 13.56,
-            "cost_cny": 98.31,
+            "cost_cny": 90.3096,
             "benchmark_pct": 11.30,
             "relative_share_pct": 60.27,
             "normalized_share_pct": 11.05
@@ -415,11 +454,10 @@ Note: If a pool has no active cycle yet, `pools.<pool_id>` is still present with
 ### 4.5 Configuration & Server-Local Write Endpoints
 - `GET /api/v1/config` — Returns `{ "server_utc": "...", "pricing_config": PricingConfig }` (accessible to authenticated remote clients).
 - Write endpoints (`PUT /api/v1/config/pricing`, `PUT /api/v1/config/quota-budget`, `PUT /api/v1/config`) require BOTH valid `Authorization: Bearer <group_token>` AND a **direct server-local loopback peer** (`127.0.0.1`, `::1`, or `::ffff:127.0.0.1`) with NO reverse-proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`). Remote or proxied write requests receive `403 Forbidden` with `{ "error": "forbidden", "message": "Pricing and quota benchmarks can only be modified locally on the server host" }`.
-- `PUT /api/v1/config/pricing` — Server-local write API for the model API pricing table:
-  Request body:
+- `PUT /api/v1/config/pricing` — Server-local write API that replaces the model API pricing table. Send the entire ordered array from section 3.1 to apply the defaults. Minimal request body:
   ```json
   {
-    "usd_to_cny": 7.25,
+    "usd_to_cny": 6.66,
     "models": [
       {
         "key": "gemini-4-neon",
@@ -433,7 +471,7 @@ Note: If a pool has no active cycle yet, `pools.<pool_id>` is still present with
     ]
   }
   ```
-  Validation: `models` must be non-empty, each rate `>= 0` and finite, `usd_to_cny > 0` if provided, valid `pool_id` (`"gemini"` | `"claude_gpt"`), unique `key`. Automatically ensures a `default` fallback profile exists at the end if omitted. Increments `version`, persists to SQLite, refreshes hot cache, returns `{ "server_utc": "...", "pricing_config": PricingConfig, "summary": FamilySummary }`.
+  Validation requires a non-empty `models` array, finite non-negative rates, a finite positive `usd_to_cny` if supplied, valid `pool_id` (`"gemini"` or `"claude_gpt"`), and unique keys. The server ensures that a `default` fallback is last. It increments `version`, persists to SQLite, refreshes the hot cache, and returns `{ "server_utc": "...", "pricing_config": PricingConfig, "summary": FamilySummary }`. Startup defaults seed new databases. Use this endpoint to update existing databases after deployment.
 - `PUT /api/v1/config/quota-budget` — Reserved write API for per-pool weekly quota USD benchmarks:
   Request body:
   ```json
@@ -516,7 +554,7 @@ Environment variables & CLI flags (CLI overrides env):
 - `--token` / `FAMILY_USAGE_TOKEN` (required; if omitted, refuses to start with clear error unless `--allow-insecure-dev-token` is passed for local testing)
 - `--gemini-weekly-usd` / `FAMILY_USAGE_GEMINI_WEEKLY_USD` (initial default `120.0`, only seeds DB if no config exists yet)
 - `--claude-weekly-usd` / `FAMILY_USAGE_CLAUDE_WEEKLY_USD` (initial default `120.0`)
-- `--usd-to-cny` / `FAMILY_USAGE_USD_TO_CNY` (initial default `7.25`)
+- `--usd-to-cny` / `FAMILY_USAGE_USD_TO_CNY` (initial default `6.66`)
 - `--reset-tolerance-sec` / `FAMILY_USAGE_RESET_TOLERANCE_SEC` (initial default `600`)
 
 ---
@@ -528,8 +566,8 @@ Environment variables & CLI flags (CLI overrides env):
 3. **Config (`config.json`)**:
    - `serverUrl`: accepts domain (`quota.example.com`, `https://quota.example.com`) OR `ip:port` (`192.168.1.10:8787`, `http://192.168.1.10:8787`, `[::1]:8787`). Domain without scheme -> `https://`; IP/localhost without scheme -> `http://`. Strips trailing slash.
    - `groupToken`: Bearer token string.
-   - `nickname`: optional custom display name (overrides `GetUserStatus` name).
-   - `identityMode`: `"account"` (default: `sha256(email)` so IDE + CLI + multiple devices of the same member merge) or `"device"` (per-machine UUID).
+   - `identityMode` is fixed to `"account"`. Identity resolution uses the salted email hash first, then the salted account-name hash, then the local device UUID if both are unavailable.
+   - `nickname` is stored empty. The display name comes from the sanitized `GetUserStatus` account name, with `Member` as the fallback. Legacy mode and nickname overrides are ignored when read and cleared on save.
    - `syncIntervalSec`: default `300` (5 minutes; min `30`).
 4. **Hook Non-Blocking Contract (`hooks/tracker.mjs`, 3s timeout)**:
    - Reads stdin payload, performs fast local transcript parse & local quota/identity fetch (budget <= 1000ms), appends sanitized delta events into `outbox.jsonl` (deduped locally by `(conv_id_hash, step_index)`), NEVER performs remote HTTP inside the hook!
@@ -544,7 +582,7 @@ Environment variables & CLI flags (CLI overrides env):
      - Header with current UTC-aligned weekly cycle range & next reset countdown (formatted in local timezone), last sync time, and **Manual Refresh (`立即刷新`)** button (bypasses 5-min throttle).
      - Pool switcher: `总览` / `Gemini Models` / `Claude & GPT`.
      - Core cards: Family official weekly consumption, tracked API value (USD/CNY), unattributed loss, member comparison table (`tabular-nums`, API value USD/CNY, benchmark %, tracked share % summing to 100% per pool, per-model expandable details).
-     - Collapsible/tabbed views: **历史周记录** (archived cycles), **单价与基准** (strictly read-only display of server's authoritative model API pricing table and weekly quota USD benchmarks), and **连接设置** (server domain or `ip:port`, connectivity test, `groupToken`, nickname, sync interval).
+     - Collapsible/tabbed views: **历史周记录** (archived cycles), **单价与基准** (read-only server pricing and weekly USD benchmarks), and **连接设置** (server domain or `ip:port`, connectivity test, `groupToken`, sync interval, locked account identification, and read-only account name).
 6. **`agy` CLI Support**:
    - `mcp_config.json` registers `bin/mcp_server.mjs` (zero-dependency JSON-RPC 2.0 stdio MCP server) exposing:
      - `family_usage_summary`

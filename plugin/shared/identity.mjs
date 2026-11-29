@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { userInfo } from 'node:os';
+import { join } from 'node:path';
+import { readJson } from './store.mjs';
 
 export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -12,8 +13,12 @@ export function hashConversationId(convId) {
 export function safeLabel(value) {
   if (typeof value !== 'string') return '';
   const label = value.trim();
-  // Profile names and nicknames can contain a mail address or path in place of a name.
+  // Profile names can contain a mail address or path in place of a name.
   return label.length <= 160 && !/[@/\\\r\n\x00-\x1f\x7f]/.test(label) ? label : '';
+}
+
+export function readCachedIdentity(dataDir) {
+  return readJson(join(dataDir, 'identity_cache.json'));
 }
 
 export function identityFromUserStatus(raw, observedAt) {
@@ -38,18 +43,12 @@ export function clientKind(env = process.env) {
   return /antigravity-cli(?:\/|$)/.test(env.ANTIGRAVITY_APP_DATA_DIR || '') ? 'cli' : 'ide';
 }
 
-export function resolveMember(config, cache, deviceId, kind) {
-  const emailId = config.identityMode === 'account' ? cache?.accountEmailId : null;
-  const nameId = config.identityMode === 'account' ? cache?.accountNameId : null;
-  let username;
-  try {
-    username = safeLabel(userInfo().username);
-  } catch {
-    username = '';
-  }
+export function resolveMember(cache, deviceId, kind) {
+  const emailId = cache?.accountEmailId;
+  const nameId = cache?.accountNameId;
   return {
     member_id: emailId || nameId || deviceId,
-    display_name: safeLabel(config.nickname) || safeLabel(cache?.name) || username || 'Member',
+    display_name: safeLabel(cache?.name) || 'Member',
     identity_source: emailId ? 'account_email_hash' : nameId ? 'account_name_hash' : 'device_id',
     device_id: deviceId,
     client_kind: kind,

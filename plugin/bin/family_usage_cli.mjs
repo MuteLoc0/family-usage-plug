@@ -66,8 +66,7 @@ const usage = `Usage: agy-family-usage <command>
   sync [--pool all|gemini|claude_gpt]
   history [--pool all|gemini|claude_gpt] [--limit 52]
   pricing
-  config [--server URL] [--token TOKEN] [--nickname NAME] [--interval SEC]
-         [--identity-mode account|device] [--enabled true|false]`;
+  config [--server URL] [--token TOKEN] [--interval SEC] [--enabled true|false]`;
 
 const stringOption = { type: 'string' };
 
@@ -110,18 +109,19 @@ async function main() {
       printPricing(clientView(dataDir).pricing_config);
       break;
     case 'config': {
-      const mapping = { server: 'serverUrl', token: 'groupToken', nickname: 'nickname', interval: 'syncIntervalSec', 'identity-mode': 'identityMode', enabled: 'enabled' };
+      const mapping = { server: 'serverUrl', token: 'groupToken', interval: 'syncIntervalSec', enabled: 'enabled' };
       if (values.enabled !== undefined && !['true', 'false'].includes(values.enabled)) {
         throw new Error('--enabled must be true or false.');
       }
-      const patch = Object.fromEntries(Object.entries(values).map(([key, value]) => [
-        mapping[key], key === 'enabled' ? value === 'true' : value,
+      // Keep legacy flags parseable for existing scripts. Only editable settings are saved.
+      const patch = Object.fromEntries(Object.entries(mapping).filter(([key]) => values[key] !== undefined).map(([key, field]) => [
+        field, key === 'enabled' ? values[key] === 'true' : values[key],
       ]));
       if (Object.keys(patch).length) await saveConfig(dataDir, patch);
-      const config = clientView(dataDir).config;
+      const { config, accountName } = clientView(dataDir);
       table(['Setting', 'Value'], [
         ['Server', config.serverUrl || '—'], ['Group token', config.hasGroupToken ? 'Saved' : '—'],
-        ['Nickname', config.nickname || '—'], ['Identity', config.identityMode],
+        ['Nickname', accountName || 'Antigravity account name'], ['Identity', config.identityMode + ' (locked)'],
         ['Interval', config.syncIntervalSec + ' s'], ['Enabled', config.enabled ? 'Yes' : 'No'],
       ]);
       break;

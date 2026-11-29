@@ -23,7 +23,7 @@ const FLAGS: [(&str, &str, &str); 7] = [
         "FAMILY_USAGE_CLAUDE_WEEKLY_USD",
         "120.0",
     ),
-    ("--usd-to-cny", "FAMILY_USAGE_USD_TO_CNY", "7.25"),
+    ("--usd-to-cny", "FAMILY_USAGE_USD_TO_CNY", "6.66"),
     (
         "--reset-tolerance-sec",
         "FAMILY_USAGE_RESET_TOLERANCE_SEC",

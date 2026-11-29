@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectToOutbox, priceEvent } from './collector.mjs';
 import { isConfigured, loadConfig, requestServer } from './config.mjs';
-import { clientKind, newDeviceId, resolveMember, sha256 } from './identity.mjs';
+import { clientKind, newDeviceId, readCachedIdentity, resolveMember, safeLabel, sha256 } from './identity.mjs';
 import { commitLocalObservation, readLocalObservation } from './ls_client.mjs';
 import { DEFAULT_PRICING_CONFIG, loadPricingConfig, savePricingConfig } from './pricing.mjs';
 import {
@@ -32,12 +32,14 @@ function activeConfig(config) {
   return null;
 }
 
-export function clientView(dataDir, config = loadConfig(dataDir)) {
+export function clientView(dataDir) {
+  const config = loadConfig(dataDir);
   const state = readSyncState(dataDir);
   const scope = scopeOf(config);
   const { groupToken, ...masked } = config;
   return {
     config: { ...masked, hasGroupToken: Boolean(groupToken) },
+    accountName: safeLabel(readCachedIdentity(dataDir)?.name),
     configured: isConfigured(config),
     summary: scope && state.cacheScope === scope ? readJson(join(dataDir, 'cached_summary.json')) : null,
     pricing_config: scope && state.cacheScope === scope ? loadPricingConfig(dataDir) : DEFAULT_PRICING_CONFIG,
@@ -175,8 +177,7 @@ export async function syncNow({
       const current = loadConfig(dataDir);
       if (!current.enabled || scopeOf(current) !== scope) return null;
       const { quota, pricing, outbox } = collectLocal({ dataDir, env, config: current, nowMs, observation });
-      const identity = readJson(join(dataDir, 'identity_cache.json'));
-      const member = resolveMember(current, identity, ensureDeviceId(dataDir), clientKind(env));
+      const member = resolveMember(readCachedIdentity(dataDir), ensureDeviceId(dataDir), clientKind(env));
       const sent = new Map();
       const events = [];
       for (const [key, event] of outbox) {

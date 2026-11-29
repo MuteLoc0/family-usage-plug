@@ -60,6 +60,8 @@ button:disabled { opacity: .6; cursor: default; }
 .primary:hover:not(:disabled) { filter: brightness(1.08); }
 input, select { width: 100%; padding: 6px 9px; }
 input::placeholder { color: var(--fu-muted); opacity: .85; }
+.field-grid input[readonly], .field-grid select:disabled { background: var(--fu-soft); color: var(--fu-muted); opacity: 1; }
+.field-grid select:disabled { cursor: not-allowed; }
 .shell { max-width: 1220px; margin: auto; padding: clamp(14px, 3vw, 36px); }
 .topbar { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 4px 0 17px; }
 h1, h2, h3, p { margin: 0; }
@@ -119,7 +121,7 @@ tr:last-child > td { border-bottom: 0; }
 .rule-key { display: block; color: var(--fu-muted); font-size: 12px; font-family: var(--editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace); margin-top: 2px; }
 .pattern-cell { color: var(--fu-muted); font-size: 12px; max-width: 280px; overflow-wrap: anywhere; }
 .field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px 13px; }
-.field-grid label, .short-field { color: var(--fu-muted); display: grid; gap: 4px; align-content: start; font-size: 12px; }
+.field-grid label, .locked-field, .short-field { color: var(--fu-muted); display: grid; gap: 4px; align-content: start; font-size: 12px; }
 .short-field { max-width: 150px; margin-bottom: 10px; }
 .check { display: flex; align-items: center; gap: 7px; margin-top: 10px; color: var(--fu-ink); }
 .check input { width: auto; min-height: auto; }

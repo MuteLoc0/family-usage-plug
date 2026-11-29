@@ -423,7 +423,7 @@ function pricing(config) {
     cell(row, model.label, 'name', model.key + (model.patterns.length ? ' · ' + model.patterns.join('、') : ''));
     cell(row, poolLabels[model.pool_id]);
     for (const key of ['input_per_1m', 'cache_read_per_1m', 'output_per_1m']) {
-      cell(row, rate.format(model[key]), 'number');
+      cell(row, '$' + rate.format(model[key]), 'number');
     }
   }
   return [meta, scroll];

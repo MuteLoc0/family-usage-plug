@@ -60,10 +60,12 @@
         <div class="field-grid">
           <label>服务器地址<input name="serverUrl" type="text" placeholder="quota.example.com 或 192.168.1.10:8787" spellcheck="false"></label>
           <label>家庭组令牌<input name="groupToken" type="password" autocomplete="new-password"></label>
-          <label>昵称<input name="nickname" type="text" placeholder="默认使用 Antigravity 账户名称" maxlength="160"></label>
-          <label>成员识别
-            <select name="identityMode"><option value="account">按账户</option><option value="device">按设备</option></select>
-          </label>
+          <label>昵称<input name="nickname" type="text" placeholder="默认使用 Antigravity 账户名称" readonly></label>
+          <div class="locked-field">
+            <label for="identity-mode">成员识别</label>
+            <select id="identity-mode" name="identityMode" aria-describedby="identity-hint" disabled><option value="account">按账户</option></select>
+            <span class="muted" id="identity-hint">已锁定为按账户</span>
+          </div>
           <label>同步间隔（秒）<input name="syncIntervalSec" type="number" min="30" step="1" required></label>
         </div>
         <label class="check"><input name="enabled" type="checkbox">启用用量采集与同步</label>

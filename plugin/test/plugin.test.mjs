@@ -10,11 +10,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { processHookEvent } from '../hooks/tracker.mjs';
-import { normalizeServerUrl, saveConfig, testServerConnection } from '../shared/config.mjs';
+import { loadConfig, normalizeServerUrl, saveConfig, testServerConnection } from '../shared/config.mjs';
 import { hashConversationId, identityFromUserStatus, resolveMember } from '../shared/identity.mjs';
 import { DEFAULT_PRICING_CONFIG, computeTokenCost, loadPricingConfig, resolvePricingProfile } from '../shared/pricing.mjs';
 import { parseQuotaSummary, parseUserStatusQuota, updateWeeklySnapshots } from '../shared/quota_parser.mjs';
-import { DAY_MS, acquireLock, readJson, readOutbox, readSyncState, resolveAppDataDirs, resolveDataDir, writeSyncState } from '../shared/store.mjs';
+import { DAY_MS, acquireLock, readJson, readOutbox, readSyncState, resolveAppDataDirs, resolveDataDir, writeJson, writeSyncState } from '../shared/store.mjs';
 import { clientView, syncNow } from '../shared/sync_client.mjs';
 import { createFamilyService } from '../sidecars/family_monitor/service.mjs';
 
@@ -78,12 +78,12 @@ function quotaResponse(now) {
 
 function summary(now, overrides = {}) {
   return {
-    generated_at: iso(now), usd_to_cny: 7.25,
+    generated_at: iso(now), usd_to_cny: 6.66,
     pools: {
       gemini: {
         pool_id: 'gemini', pool_label: 'Gemini Models', cycle_id: 31,
         last_reset_at: iso(now - 2 * DAY_MS), next_reset_at: iso(now + 5 * DAY_MS),
-        official_consumed_pct: 60, tracked_cost_usd: 1.2, tracked_cost_cny: 8.7,
+        official_consumed_pct: 60, tracked_cost_usd: 1.2, tracked_cost_cny: 7.992,
         unattributed_pct: 58, members: [], by_model: [], ...overrides,
       },
       claude_gpt: {
@@ -92,7 +92,7 @@ function summary(now, overrides = {}) {
         members: [], by_model: [],
       },
     },
-    overall: { tracked_cost_usd: 1.2, tracked_cost_cny: 8.7, members: [] },
+    overall: { tracked_cost_usd: 1.2, tracked_cost_cny: 7.992, members: [] },
   };
 }
 
@@ -225,42 +225,79 @@ test('anchors a mid-week +3 day transition, excludes the exact 30-minute boundar
   assert.equal(later.gemini.reset_confidence, 3);
 });
 
-test('hashes account email, falls back to a hashed profile name, and supports device mode and nickname', () => {
+test('uses hashed account identities and the sanitized Antigravity account name', () => {
   const hash = (text, length) => createHash('sha256').update(text).digest('hex').slice(0, length);
   const cache = identityFromUserStatus({ userStatus: account }, Date.now());
-  const member = resolveMember({ identityMode: 'account' }, cache, 'dev_abc', 'ide');
+  const member = resolveMember(cache, 'dev_abc', 'ide');
   assert.deepEqual(member, {
     member_id: 'usr_' + hash('agy-family:v1:alice.test@example.org', 16),
     display_name: 'Alice 张', identity_source: 'account_email_hash', device_id: 'dev_abc',
     client_kind: 'ide', tier_name: 'Google AI Pro',
   });
   const named = identityFromUserStatus({ userStatus: { name: account.name } }, Date.now());
-  const nameMember = resolveMember({ identityMode: 'account', nickname: 'Alice' }, named, 'dev_abc', 'cli');
+  const nameMember = resolveMember(named, 'dev_abc', 'cli');
   assert.equal(nameMember.member_id, 'usr_' + hash('agy-family:name:v1:alice 张', 16));
   assert.equal(nameMember.identity_source, 'account_name_hash');
-  assert.equal(nameMember.display_name, 'Alice');
-  assert.equal(resolveMember({ identityMode: 'device' }, cache, 'dev_abc', 'cli').member_id, 'dev_abc');
-  assert.equal(resolveMember({ identityMode: 'account' }, null, 'dev_abc', 'cli').member_id, 'dev_abc');
+  assert.equal(nameMember.display_name, account.name);
+  const anonymous = resolveMember(null, 'dev_abc', 'cli');
+  assert.equal(anonymous.member_id, 'dev_abc');
+  assert.equal(anonymous.identity_source, 'device_id');
+  assert.equal(anonymous.display_name, 'Member');
   assert.equal(hashConversationId('some-conversation'), 'c_' + hash('agy-family:conv:v1:some-conversation', 20));
   assert.ok(!/example\.org/i.test(JSON.stringify([cache, member])));
   const badName = identityFromUserStatus({ userStatus: { ...account, name: account.email } }, Date.now());
   assert.equal(badName.name, '');
-  assert.notEqual(resolveMember({ identityMode: 'account', nickname: account.email }, badName, 'dev_abc', 'cli').display_name, account.email);
+  assert.equal(resolveMember(badName, 'dev_abc', 'cli').display_name, 'Member');
+});
+
+test('ignores and clears legacy identity settings on load and save', async (t) => {
+  const { dataDir } = workspace(t);
+  const path = join(dataDir, 'config.json');
+  const legacy = { nickname: 'Old Name', identityMode: 'device', identity_mode: 'device' };
+  writeJson(path, { ...legacy, serverUrl: 'https://example.org', groupToken: token, syncIntervalSec: 45, enabled: false });
+  const loaded = loadConfig(dataDir);
+  assert.deepEqual(loaded, {
+    nickname: '', identityMode: 'account', serverUrl: 'https://example.org',
+    groupToken: token, syncIntervalSec: 45, enabled: false,
+  });
+  const saved = await saveConfig(dataDir, { ...legacy, nickname: 42, syncIntervalSec: 60 });
+  assert.deepEqual(saved, { ...loaded, syncIntervalSec: 60 });
+  assert.deepEqual(readJson(path), saved);
 });
 
 test('uses ordered pricing and calculates API-equivalent cost at the contract rates', () => {
   const { models, usd_to_cny, weekly_quota_usd } = DEFAULT_PRICING_CONFIG;
-  assert.equal(usd_to_cny, 7.25);
+  assert.equal(usd_to_cny, 6.66);
   assert.deepEqual(weekly_quota_usd, { gemini: 120, claude_gpt: 120 });
   assert.deepEqual(models.map(({ key }) => key), [
-    'gemini-4-neon', 'gemini-pro', 'gemini-flash', 'claude-opus', 'claude-sonnet', 'gpt', 'default',
+    'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash',
+    'gemini-pro', 'gemini-flash', 'claude-opus', 'claude-sonnet', 'gpt', 'default',
   ]);
-  assert.equal(resolvePricingProfile(' GEMINI-4-Neon ').key, 'gemini-4-neon');
-  assert.equal(resolvePricingProfile('Claude Opus').key, 'claude-opus');
-  assert.equal(resolvePricingProfile('auto').key, 'default');
+  const tokens = { input_tokens: 1_000_000, cache_read_tokens: 1_000_000, output_tokens: 1_000_000 };
+  for (const [name, key, input, cacheRead, output] of [
+    ['Gemini 4 Carbon', 'gemini-4-carbon', 4, 0.20, 20],
+    ['gemini-pro-orchestrator', 'gemini-4-carbon', 4, 0.20, 20],
+    ['gemini-pro-orchestrator-argon', 'gemini-4-argon', 4, 0.20, 20],
+    [' GEMINI-PRO-ORCHESTRATOR-NEON ', 'gemini-4-neon', 3, 0.15, 15],
+    ['gemini-4-hydrogen', 'gemini-4-hydrogen', 1.5, 0.075, 7.5],
+    ['gemini-3.8-flash', 'gemini-3.8-flash', 0.75, 0.075, 3.75],
+    ['Gemini 3.6 Flash', 'gemini-3.8-flash', 0.75, 0.075, 3.75],
+    ['gemini-3.1-pro', 'gemini-pro', 2, 0.20, 12],
+    ['gemini-2.5-flash', 'gemini-flash', 0.30, 0.03, 2.50],
+    ['Claude Opus', 'claude-opus', 4, 0.20, 20],
+    ['Claude Sonnet', 'claude-sonnet', 2, 0.10, 10],
+    ['GPT Codex', 'gpt', 2, 0.10, 10],
+    ['auto', 'default', 1.5, 0.075, 7.5],
+  ]) {
+    const result = computeTokenCost(tokens, name);
+    assert.equal(result.pricing_profile_key, key, name);
+    assert.deepEqual([result.input_usd, result.cache_read_usd, result.output_usd], [input, cacheRead, output], name);
+    assert.equal(result.total_cny, (input + cacheRead + output) * 6.66, name);
+  }
+  assert.equal(resolvePricingProfile('gemini-pro-orchestrator-unclassified').key, 'gemini-pro');
   const cost = computeTokenCost(step(1, Date.now()), 'Gemini 4 Neon');
   assert.ok(Math.abs(cost.total_usd - 0.099) < 1e-10);
-  assert.ok(Math.abs(cost.total_cny - 0.71775) < 1e-10);
+  assert.ok(Math.abs(cost.total_cny - 0.65934) < 1e-10);
 });
 
 test('round-trips sanitized usage, deduplicates roots, widens the scan window, and adopts server prices', async (t) => {
@@ -269,7 +306,7 @@ test('round-trips sanitized usage, deduplicates roots, widens the scan window, a
   const seen = [];
   const pricing = structuredClone(DEFAULT_PRICING_CONFIG);
   pricing.version = 11;
-  pricing.models[0].input_per_1m = 6;
+  pricing.models.find(({ key }) => key === 'gemini-4-neon').input_per_1m = 6;
   let disconnect = true;
   const server = await jsonServer(t, (req, data, json, res) => {
     if (req.url === '/api/v1/sync') {
@@ -294,7 +331,7 @@ test('round-trips sanitized usage, deduplicates roots, widens the scan window, a
     }
     return json(quotaResponse(now));
   });
-  await saveConfig(dataDir, { serverUrl: server, groupToken: token });
+  writeJson(join(dataDir, 'config.json'), { serverUrl: server, groupToken: token, identityMode: 'device', nickname: 'Old Nickname' });
   const conv = 'private-conversation-id';
   const early = step(1, now - 3 * DAY_MS);
   const current = step(2, now - 10 * minute, 'MODEL_PLACEHOLDER_42');
@@ -323,6 +360,7 @@ test('round-trips sanitized usage, deduplicates roots, widens the scan window, a
   assert.equal(event.model_name, 'gemini-4-neon-high');
   assert.equal(event.conv_id_hash, hashConversationId(conv));
   assert.equal(seen[1].member.display_name, account.name);
+  assert.equal(seen[1].member.identity_source, 'account_email_hash');
   assert.equal(seen[1].quota_snapshots.length, 2);
   assert.deepEqual(Object.keys(event).sort(), [
     'cache_read_tokens', 'client_cache_read_usd', 'client_cost_usd', 'client_input_usd', 'client_output_usd',
@@ -529,11 +567,17 @@ test('direct CLI config, status, pricing, and forced sync share the same local s
     return json({ cycles: [] });
   });
   const cli = async (...args) => (await launch(process.execPath, ['bin/family_usage_cli.mjs', ...args], env, '').result);
-  const saved = await cli('config', '--server', server, '--token', token, '--nickname', 'A', '--interval', '30');
+  writeJson(join(dataDir, 'identity_cache.json'), identityFromUserStatus(account, now));
+  const saved = await cli('config', '--server', server, '--token', token, '--nickname', 'Old Nickname',
+    '--identity-mode', 'device', '--interval', '30');
   assert.equal(saved.code, 0);
   assert.match(saved.stdout, /Group token  Saved/);
   assert.ok(!saved.stdout.includes(token));
-  assert.equal(clientView(dataDir).config.nickname, 'A');
+  assert.match(saved.stdout, /Alice 张/);
+  assert.match(saved.stdout, /account \(locked\)/);
+  assert.ok(!saved.stdout.includes('Old Nickname'));
+  assert.equal(clientView(dataDir).config.nickname, '');
+  assert.equal(clientView(dataDir).config.identityMode, 'account');
   assert.match((await cli('sync')).stdout, /Official used/);
   assert.match((await cli('sync')).stdout, /Last sync/);
   assert.equal(syncs, 2);
@@ -563,15 +607,25 @@ test('Sidecar handles masked configuration, manual refresh, history, and read-on
   const sidecar = createFamilyService({ env, dataDir });
   t.after(() => sidecar.stop());
   assert.equal(sidecar.state().configured, false);
+  assert.equal(sidecar.state().accountName, '');
   assert.equal(sidecar.pricing, undefined);
   assert.equal(sidecar.quotaBudget, undefined);
-  const local = await sidecar.save({ serverUrl: server, groupToken: token, nickname: 'A', syncIntervalSec: 45, test: true });
+  const local = await sidecar.save({
+    serverUrl: server, groupToken: token, nickname: 'Old Nickname', identityMode: 'device',
+    syncIntervalSec: 45, test: true,
+  });
   assert.equal(local.connection.authenticated, true);
   assert.equal(local.config.syncIntervalSec, 45);
   assert.equal(local.config.hasGroupToken, true);
+  assert.equal(local.config.nickname, '');
+  assert.equal(local.config.identityMode, 'account');
   assert.ok(!JSON.stringify(local).includes(token));
+  env.ANTIGRAVITY_LS_ADDRESS = await jsonServer(t, (req, _, json) => {
+    json(req.url.endsWith('/GetUserStatus') ? { userStatus: account } : quotaResponse(now));
+  });
   assert.equal((await sidecar.test({ serverUrl: server + '/' })).authenticated, true);
   assert.equal((await sidecar.start()).status, 'synced');
+  assert.equal(sidecar.state().accountName, account.name);
   assert.equal((await sidecar.refresh()).status, 'synced');
   assert.equal((await sidecar.history({ pool: 'gemini' })).cycles[0].cycle_id, 17);
   assert.equal((await sidecar.historyDetail({ cycleId: '17' })).cycle_id, 17);

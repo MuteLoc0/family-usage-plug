@@ -94,6 +94,7 @@ function renderStatus() {
   status.dataset.kind = kind;
   status.title = sync.lastError || '';
   $('refresh').disabled = !configured || !config.enabled || refreshing;
+  if (panel === 'settings') $('settings-form').elements.nickname.value = state.accountName;
 }
 
 function empty(message, settings = false) {
@@ -234,7 +235,8 @@ function fillSettings() {
   if (!state) return;
   const form = $('settings-form').elements;
   const { config } = state;
-  for (const key of ['serverUrl', 'nickname', 'identityMode', 'syncIntervalSec']) form[key].value = config[key];
+  for (const key of ['serverUrl', 'syncIntervalSec']) form[key].value = config[key];
+  form.nickname.value = state.accountName;
   form.groupToken.value = '';
   form.groupToken.placeholder = config.hasGroupToken ? '已保存，填写可替换' : '输入家庭组令牌';
   form.enabled.checked = config.enabled;
@@ -356,8 +358,6 @@ function settingsPatch() {
   return {
     serverUrl: form.serverUrl.value,
     ...(form.groupToken.value ? { groupToken: form.groupToken.value } : {}),
-    nickname: form.nickname.value,
-    identityMode: form.identityMode.value,
     syncIntervalSec: Number(form.syncIntervalSec.value),
     enabled: form.enabled.checked,
   };

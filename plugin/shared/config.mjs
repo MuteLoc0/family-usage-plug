@@ -2,14 +2,14 @@ import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { readJson, resolveDataDir, withStateLock, writeJson } from './store.mjs';
 
-export const DEFAULT_CONFIG = Object.freeze({
+const EDITABLE_DEFAULTS = {
   serverUrl: '',
   groupToken: '',
-  nickname: '',
-  identityMode: 'account',
   syncIntervalSec: 300,
   enabled: true,
-});
+};
+
+export const DEFAULT_CONFIG = Object.freeze({ ...EDITABLE_DEFAULTS, nickname: '', identityMode: 'account' });
 
 export function normalizeServerUrl(value) {
   if (typeof value !== 'string' || !value.trim()) throw new Error('Enter a server domain or IP address.');
@@ -44,7 +44,12 @@ export function normalizeServerUrl(value) {
 }
 
 export function loadConfig(dataDir = resolveDataDir()) {
-  return { ...DEFAULT_CONFIG, ...readJson(join(dataDir, 'config.json')) };
+  const saved = readJson(join(dataDir, 'config.json')) ?? {};
+  const config = { ...DEFAULT_CONFIG };
+  for (const key of Object.keys(EDITABLE_DEFAULTS)) {
+    if (Object.hasOwn(saved, key)) config[key] = saved[key];
+  }
+  return config;
 }
 
 export function isConfigured(config) {
@@ -54,18 +59,15 @@ export function isConfigured(config) {
 export function saveConfig(dataDir, patch) {
   return withStateLock(dataDir, () => {
     const config = loadConfig(dataDir);
-    for (const key of Object.keys(DEFAULT_CONFIG)) {
+    for (const key of Object.keys(EDITABLE_DEFAULTS)) {
       if (Object.hasOwn(patch, key)) config[key] = patch[key];
     }
-    for (const key of ['serverUrl', 'groupToken', 'nickname']) {
+    for (const key of ['serverUrl', 'groupToken']) {
       if (typeof config[key] !== 'string') throw new Error(`${key} must be text.`);
       config[key] = config[key].trim();
     }
     if (config.serverUrl) config.serverUrl = normalizeServerUrl(config.serverUrl);
     if (/[^\x21-\x7e]/.test(config.groupToken)) throw new Error('Group token must be printable ASCII without spaces.');
-    if (!['account', 'device'].includes(config.identityMode)) {
-      throw new Error('Identity mode must be account or device.');
-    }
     config.syncIntervalSec = Number(config.syncIntervalSec);
     if (!Number.isSafeInteger(config.syncIntervalSec) || config.syncIntervalSec < 30
       || config.syncIntervalSec > 2_147_483) {

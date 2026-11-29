@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { identityFromUserStatus } from './identity.mjs';
+import { identityFromUserStatus, readCachedIdentity } from './identity.mjs';
 import { parseQuotaSummary, parseUserStatusQuota, updateWeeklySnapshots } from './quota_parser.mjs';
 import { readJson, writeJson } from './store.mjs';
 
@@ -59,11 +59,10 @@ export async function readLocalObservation({ env, dataDir, nowMs, startup = fals
 
 export function commitLocalObservation(dataDir, observation) {
   const quotaPath = join(dataDir, 'weekly_quota.json');
-  const identityPath = join(dataDir, 'identity_cache.json');
   const prior = readJson(quotaPath, { snapshots: {}, aliases: {} });
   if (!observation) return prior;
-  if (observation.identity && observation.observedAt >= (readJson(identityPath)?.observedAt ?? -Infinity)) {
-    writeJson(identityPath, observation.identity);
+  if (observation.identity && observation.observedAt >= (readCachedIdentity(dataDir)?.observedAt ?? -Infinity)) {
+    writeJson(join(dataDir, 'identity_cache.json'), observation.identity);
   }
   const quota = {
     snapshots: updateWeeklySnapshots(prior.snapshots, observation.buckets, observation.observedAt),

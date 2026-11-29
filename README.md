@@ -11,7 +11,7 @@
 - **模型 API 价值同步与服务端本机配置接口**：服务端维护权威**模型 API 单价表**（`USD / 1M Tokens`、USD→CNY 汇率）与**各池周满额基准**（如 Google AI Pro 默认 `$120`），提供仅限服务端本机环回地址调用的写入 API（`PUT /api/v1/config/pricing`、`PUT /api/v1/config/quota-budget`、`PUT /api/v1/config`；远程客户端请求返回 `403 Forbidden`），并在每次同步时下发给客户端做只读展示与统一口径计算。
 - **成员归因与未归因损耗**：统计每位成员自上次周重置以来的 API 等价价值（USD / CNY）、基于周基准的反推百分比（允许超过 100%）、成员在各池已追踪总用量中的占比（**已追踪占比**，所有已追踪成员总和为 `100%`），以及未装插件设备产生的未归因损耗。
 - **非阻塞采集与克制通信**：Lifecycle Hooks（3s 超时）仅做本地毫秒级增量扫描与出队写入，不阻塞主对话；默认每 **5 分钟（300s，可配置）** 自动同步一次，启动时自动同步一次，UI / CLI / MCP 均支持无视冷却的**手动立即刷新**。
-- **脱敏隐私边界**：绝不上传对话正文、Prompt、模型回复、本地文件路径或原始邮箱；仅上传成员展示名（默认读取 Antigravity `GetUserStatus` 账户 `name`，支持自定义昵称）、加盐哈希 `member_id` / `conv_id_hash`、模型名、Token 数值与额度快照。
+- **脱敏隐私边界**：绝不上传对话正文、Prompt、模型回复、本地文件路径或原始邮箱；仅上传成员展示名（Antigravity `GetUserStatus` 返回的账户名）、加盐哈希 `member_id` / `conv_id_hash`、模型名、Token 数值与额度快照。
 - **跨平台极致轻量服务端**：单二进制 Rust 服务端（`axum` + `tokio` 最小特性 + `rusqlite` bundled WAL），支持 **macOS** 与 **Linux**，无需外部数据库，空闲 CPU ≈ 0%，常驻内存约 **5–6 MiB**，热缓存查询响应 `< 1 ms`。
 - **高效且可读的历史留档**：每轮周重置自动归档到 SQLite，并在 `<data_dir>/history/` 生成人类直接可读的 JSON 与 Markdown 周报表格；断网延迟补传的旧周期记录自动落入对应历史周报并更新留档，不污染新周期。
 
@@ -90,7 +90,7 @@ FAMILY_USAGE_TOKEN="replace-with-a-strong-family-token" \
   --data-dir ./data \
   --gemini-weekly-usd 120 \
   --claude-weekly-usd 120 \
-  --usd-to-cny 7.25 \
+  --usd-to-cny 6.66 \
   --reset-tolerance-sec 600
 ```
 
@@ -103,7 +103,7 @@ FAMILY_USAGE_TOKEN="replace-with-a-strong-family-token" \
 | `--token` | `FAMILY_USAGE_TOKEN` | *(必填)* | 家庭组共享 Bearer Token |
 | `--gemini-weekly-usd` | `FAMILY_USAGE_GEMINI_WEEKLY_USD` | `120.0` | 首次初始化 `Gemini Models` 周满额基准（USD） |
 | `--claude-weekly-usd` | `FAMILY_USAGE_CLAUDE_WEEKLY_USD` | `120.0` | 首次初始化 `Claude & GPT` 周满额基准（USD） |
-| `--usd-to-cny` | `FAMILY_USAGE_USD_TO_CNY` | `7.25` | 首次初始化 USD→CNY 汇率 |
+| `--usd-to-cny` | `FAMILY_USAGE_USD_TO_CNY` | `6.66` | 首次初始化 USD→CNY 汇率 |
 | `--reset-tolerance-sec` | `FAMILY_USAGE_RESET_TOLERANCE_SEC` | `600` | 家庭组成员周重置时间共识容差（秒，范围 `60..=7200`） |
 
 > 浏览器直接访问 `http://<server-host>:8787/` 即可打开内嵌只读 Web 看板，输入群组 Token 查看本周汇总、模型单价表与历史周报。
@@ -153,7 +153,7 @@ agy plugin validate ./plugin --strict
    - 域名示例：`quota.example.com`（自动补全为 `https://quota.example.com`）或 `https://quota.example.com`
    - 局域网 / IP 示例：`192.168.1.10:8787`（自动补全为 `http://192.168.1.10:8787`）或 `http://192.168.1.10:8787`
    - 本地示例：`127.0.0.1:8787`、`localhost:8787`、`[::1]:8787`
-3. 填写 **家庭组令牌（`groupToken`）**、可选 **昵称**（留空则默认使用 Antigravity 账户名）与 **同步间隔**（默认 `300` 秒）。
+3. 填写 **家庭组令牌（`groupToken`）**与 **同步间隔**（默认 `300` 秒）。**成员识别**锁定为**按账户**，**昵称**只读显示 Antigravity 账户名。
 4. 点击 **「测试连接」** 确认连通性与鉴权通过后，点击 **「保存设置」**。
 
 #### 方式 B：通过 CLI 配置（适合 `agy` CLI 或无界面环境）
@@ -169,7 +169,7 @@ node ./plugin/bin/family_usage_cli.mjs config \
 node ./plugin/bin/family_usage_cli.mjs config \
   --server 192.168.1.10:8787 \
   --token "replace-with-a-strong-family-token" \
-  --nickname "Alice"
+  --interval 300
 
 # 立即触发一次手动同步（无视 5 分钟冷却）
 node ./plugin/bin/family_usage_cli.mjs sync
@@ -206,47 +206,22 @@ curl -X PUT http://127.0.0.1:8787/api/v1/config/quota-budget \
   }'
 ```
 
-### 2. 写入模型 API 计算价值表格（USD / 百万 Token）
+### 2. 更新已有部署的模型单价和汇率
+
+SQLite 中已有的 `pricing_config` 在服务重启后继续生效。部署新版后，在 `loc0-mac-mini` 上进入新版仓库根目录，将 `FAMILY_USAGE_TOKEN` 设为运行中服务使用的家庭组令牌，然后执行以下命令。若服务监听其他端口，替换命令中的 `8787`。
 
 ```bash
-curl -X PUT http://127.0.0.1:8787/api/v1/config/pricing \
+node --input-type=module -e '
+  import { DEFAULT_PRICING_CONFIG } from "./plugin/shared/pricing.mjs";
+  const { usd_to_cny, models } = DEFAULT_PRICING_CONFIG;
+  console.log(JSON.stringify({ usd_to_cny, models }));
+' | curl --fail-with-body -sS -X PUT http://127.0.0.1:8787/api/v1/config/pricing \
   -H "Authorization: Bearer $FAMILY_USAGE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "usd_to_cny": 7.25,
-    "models": [
-      {
-        "key": "gemini-4-neon",
-        "label": "Gemini 4 Neon",
-        "pool_id": "gemini",
-        "patterns": ["neon"],
-        "input_per_1m": 3.0,
-        "cache_read_per_1m": 0.15,
-        "output_per_1m": 15.0
-      },
-      {
-        "key": "claude-opus",
-        "label": "Claude Opus",
-        "pool_id": "claude_gpt",
-        "patterns": ["opus"],
-        "input_per_1m": 15.0,
-        "cache_read_per_1m": 1.5,
-        "output_per_1m": 75.0
-      },
-      {
-        "key": "default",
-        "label": "Default (Auto)",
-        "pool_id": "gemini",
-        "patterns": [],
-        "input_per_1m": 1.25,
-        "cache_read_per_1m": 0.125,
-        "output_per_1m": 10.0
-      }
-    ]
-  }'
+  --data-binary @-
 ```
 
-> 写入成功后，服务端会递增 `pricing_config.version`、持久化到 SQLite、立即刷新当前周期汇总与热缓存，并在下次同步时自动下发给全部家庭成员客户端（客户端「单价与基准」页仅做只读展示）。
+接口以请求中的 `models` 整表替换现有模型规则。上面的命令提交完整默认表和 `6.66` 汇率，保留现有周额度基准、套餐名称与重置容差。写入成功后，服务端递增 `pricing_config.version`，持久化到 SQLite，立即重算当前周期，并在客户端下次同步时下发新配置。可用同一令牌调用 `GET /api/v1/config` 核对版本、汇率和模型顺序。
 
 ---
 
@@ -273,7 +248,7 @@ cd plugin && npm test
 agy plugin validate ./plugin --strict
 ```
 
-- **自动化测试**：Rust 服务端 **19/19** 通过（4 单元测试 + 15 集成测试，无编译警告）；插件 `node:test` **14/14** 通过；`agy plugin validate ./plugin --strict` 通过。
+- **自动化测试**：Rust 服务端 **20/20** 通过（5 单元测试和 15 集成测试），插件 `node:test` **15/15** 通过，`agy plugin validate ./plugin --strict` 通过。
 - **端到端联调**：启动真实 Release 二进制验证多成员跨池同步、±4 分钟重置时间共识归一、5 分钟节流与手动刷新、周基准与模型单价写入及重算、Google 周中提前重置自动归档与延迟事件回填、以及无敏感对话正文/邮箱泄露。
 - **资源占用与性能实测**：
   - Hook 本地执行耗时：**~15 ms**（远低于 3s 限制，不阻塞对话）

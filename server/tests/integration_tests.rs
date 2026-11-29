@@ -319,6 +319,7 @@ fn auth_health_dashboard_and_empty_summary() {
         );
     }
     let summary = server.summary();
+    close_to(&summary["pricing_config"]["usd_to_cny"], 6.66);
     for pool in ["gemini", "claude_gpt"] {
         let pool = &summary["summary"]["pools"][pool];
         assert!(pool["cycle_id"].is_null());
@@ -336,7 +337,11 @@ fn auth_health_dashboard_and_empty_summary() {
             .map(|model| model["key"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [
+            "gemini-4-carbon",
+            "gemini-4-argon",
             "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
             "gemini-pro",
             "gemini-flash",
             "claude-opus",
@@ -395,7 +400,7 @@ fn duplicate_upserts_are_idempotent_and_dont_store_private_fields() {
     let first = server.sync("Alice", vec![quota.clone()], vec![event.clone()]);
     assert_eq!(first["ingest"]["inserted_events"], 1);
     close_to(&pool(&first)["tracked_cost_usd"], 0.099);
-    close_to(&pool(&first)["tracked_cost_cny"], 0.71775);
+    close_to(&pool(&first)["tracked_cost_cny"], 0.65934);
     let repeated = server.sync("Alice", vec![quota], vec![event.clone()]);
     assert_eq!(repeated["ingest"]["inserted_events"], 0);
     assert_eq!(repeated["ingest"]["updated_events"], 0);
@@ -711,7 +716,7 @@ fn usage_math_distinguishes_benchmark_normalized_and_unattributed() {
     let low = server.sync("Alice", vec![], vec![event(1, BEFORE, 2_000_000)]);
     close_to(&pool(&low)["unattributed_pct"], 35.0);
     close_to(&pool(&low)["unattributed_cost_usd"], 42.0);
-    close_to(&pool(&low)["unattributed_cost_cny"], 304.5);
+    close_to(&pool(&low)["unattributed_cost_cny"], 279.72);
     close_to(&pool(&low)["implied_full_usd"], 50.0);
     close_to(
         &low["summary"]["overall"]["members"][0]["by_pool"]["gemini"]["relative_share_pct"],
@@ -991,7 +996,7 @@ fn export_writes_both_formats_for_active_and_archived_cycles() {
     assert_eq!(active["cycle_id"], id);
     let markdown = active["markdown"].as_str().unwrap();
     assert!(markdown.contains("周基准占比 | 已追踪占比"));
-    assert!(markdown.contains("| Alice | $12.00 | ¥87.00 | 10.00% | 100.00% |"));
+    assert!(markdown.contains("| Alice | $12.00 | ¥79.92 | 10.00% | 100.00% |"));
     let json_path = active["json_path"].as_str().unwrap();
     let markdown_path = active["markdown_path"].as_str().unwrap();
     let archived: Value = serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
@@ -1021,7 +1026,7 @@ fn export_writes_both_formats_for_active_and_archived_cycles() {
     server.sync("Bob", vec![], vec![event(1, BEFORE, 200_000)]);
     let frozen = history(&server, id);
     close_to(&frozen["tracked_cost_usd"], 15.0);
-    close_to(&frozen["tracked_cost_cny"], 108.75);
+    close_to(&frozen["tracked_cost_cny"], 99.9);
     fs::remove_file(json_path).unwrap();
     fs::remove_file(markdown_path).unwrap();
     let archived = server.json(
@@ -1035,7 +1040,7 @@ fn export_writes_both_formats_for_active_and_archived_cycles() {
     assert_eq!(archived["markdown_path"], markdown_path);
     let markdown = archived["markdown"].as_str().unwrap();
     assert!(markdown.contains("周基准占比 | 已追踪占比"));
-    assert!(markdown.contains("| Bob | $3.00 | ¥21.75 | 2.50% | 20.00% |"));
+    assert!(markdown.contains("| Bob | $3.00 | ¥19.98 | 2.50% | 20.00% |"));
     assert!(fs::metadata(json_path).is_ok());
     assert!(fs::metadata(markdown_path).is_ok());
     server.json("POST", "/api/v1/history/999/export", None, 404);

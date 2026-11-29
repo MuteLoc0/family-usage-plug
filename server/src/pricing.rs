@@ -117,6 +117,7 @@ impl PricingConfig {
         if !raw.is_empty() && raw != "auto" {
             for profile in self.models.iter().filter(|model| model.key != "default") {
                 if raw == profile.key.to_lowercase()
+                    || (raw == "gemini-pro-orchestrator" && profile.key == "gemini-4-carbon")
                     || profile
                         .patterns
                         .iter()
@@ -281,13 +282,27 @@ fn default_model() -> Model {
         "Default (Auto)",
         Pool::Gemini,
         &[],
-        [1.25, 0.125, 10.0],
+        [1.5, 0.075, 7.5],
     )
 }
 
 fn default_models() -> Vec<Model> {
     use Pool::{ClaudeGpt, Gemini};
     vec![
+        model(
+            "gemini-4-carbon",
+            "Gemini 4 Carbon",
+            Gemini,
+            &["carbon"],
+            [4.0, 0.20, 20.0],
+        ),
+        model(
+            "gemini-4-argon",
+            "Gemini 4 Argon",
+            Gemini,
+            &["argon"],
+            [4.0, 0.20, 20.0],
+        ),
         model(
             "gemini-4-neon",
             "Gemini 4 Neon",
@@ -296,48 +311,60 @@ fn default_models() -> Vec<Model> {
             [3.0, 0.15, 15.0],
         ),
         model(
+            "gemini-4-hydrogen",
+            "Gemini 4 Hydrogen",
+            Gemini,
+            &["hydrogen"],
+            [1.5, 0.075, 7.5],
+        ),
+        model(
+            "gemini-3.8-flash",
+            "Gemini 3.8 / 3.6 Flash",
+            Gemini,
+            &["3.8-flash", "3.8 flash", "3.6-flash", "3.6 flash"],
+            [0.75, 0.075, 3.75],
+        ),
+        model(
             "gemini-pro",
-            "Gemini Pro / Hydrogen / Argon",
+            "Gemini 3.1 / 2.5 Pro",
             Gemini,
             &[
-                "pro",
-                "hydrogen",
-                "argon",
-                "carbon",
-                "ultra",
+                "gemini-3.1-pro",
                 "gemini-3",
-                "gemini-4",
                 "gemini-2.5-pro",
+                "pro",
+                "ultra",
+                "gemini-4",
             ],
-            [1.25, 0.125, 10.0],
+            [2.0, 0.20, 12.0],
         ),
         model(
             "gemini-flash",
             "Gemini Flash",
             Gemini,
             &["flash", "lite", "gemini-2.5-flash"],
-            [0.15, 0.015, 0.60],
+            [0.30, 0.03, 2.50],
         ),
         model(
             "claude-opus",
-            "Claude Opus",
+            "Claude Opus 5.5",
             ClaudeGpt,
             &["opus"],
-            [15.0, 1.5, 75.0],
+            [4.0, 0.20, 20.0],
         ),
         model(
             "claude-sonnet",
-            "Claude Sonnet / Haiku",
+            "Claude Sonnet 5.5 / Haiku",
             ClaudeGpt,
             &["claude", "sonnet", "haiku"],
-            [3.0, 0.30, 15.0],
+            [2.0, 0.10, 10.0],
         ),
         model(
             "gpt",
             "GPT / o-series / Codex",
             ClaudeGpt,
             &["gpt", "o1", "o3", "o4", "codex"],
-            [2.5, 0.25, 10.0],
+            [2.0, 0.10, 10.0],
         ),
         default_model(),
     ]
@@ -350,7 +377,7 @@ mod tests {
     #[test]
     fn resolves_order_and_calculates_each_token_rate() {
         let mut config = PricingConfig::seed(
-            7.25,
+            6.66,
             QuotaBudget {
                 gemini: 120.0,
                 claude_gpt: 120.0,
@@ -367,11 +394,93 @@ mod tests {
         });
         assert!((cost - 0.099).abs() < 1e-12);
         assert_eq!(config.resolve("Claude Sonnet Opus").key, "claude-opus");
-        assert_eq!(config.resolve("ARGON").key, "gemini-pro");
         assert_eq!(config.resolve("auto").key, "default");
         assert_eq!(config.resolve("").key, "default");
         assert_eq!(config.resolve("unknown").key, "default");
         config.models.clear();
-        assert_eq!(config.resolve("unknown").output_per_1m, 10.0);
+        assert_eq!(config.resolve("unknown").output_per_1m, 7.5);
+    }
+
+    #[test]
+    fn prices_gemini_variants_and_orchestrators_by_their_matched_profile() {
+        let config = PricingConfig::seed(
+            6.66,
+            QuotaBudget {
+                gemini: 120.0,
+                claude_gpt: 120.0,
+            },
+            600,
+        )
+        .unwrap();
+        let tokens = Tokens {
+            input: 500_000,
+            cache_read: 2_000_000,
+            output: 250_000,
+        };
+        for (name, key, rates, usd) in [
+            ("gemini-4-carbon", "gemini-4-carbon", [4.0, 0.20, 20.0], 7.4),
+            (
+                "gemini-pro-orchestrator",
+                "gemini-4-carbon",
+                [4.0, 0.20, 20.0],
+                7.4,
+            ),
+            (
+                "gemini-pro-orchestrator-argon",
+                "gemini-4-argon",
+                [4.0, 0.20, 20.0],
+                7.4,
+            ),
+            (
+                "gemini-pro-orchestrator-neon",
+                "gemini-4-neon",
+                [3.0, 0.15, 15.0],
+                5.55,
+            ),
+            (
+                "gemini-4-hydrogen",
+                "gemini-4-hydrogen",
+                [1.5, 0.075, 7.5],
+                2.775,
+            ),
+            (
+                "gemini-3.8-flash",
+                "gemini-3.8-flash",
+                [0.75, 0.075, 3.75],
+                1.4625,
+            ),
+            (
+                "Gemini 3.6 Flash",
+                "gemini-3.8-flash",
+                [0.75, 0.075, 3.75],
+                1.4625,
+            ),
+            (
+                "gemini-pro-orchestrator-unclassified",
+                "gemini-pro",
+                [2.0, 0.20, 12.0],
+                4.4,
+            ),
+            (
+                "gemini-2.5-flash",
+                "gemini-flash",
+                [0.30, 0.03, 2.50],
+                0.835,
+            ),
+        ] {
+            let profile = config.resolve(name);
+            assert_eq!(profile.key, key, "{name}");
+            assert_eq!(profile.pool_id, Pool::Gemini, "{name}");
+            assert_eq!(
+                [
+                    profile.input_per_1m,
+                    profile.cache_read_per_1m,
+                    profile.output_per_1m
+                ],
+                rates,
+                "{name}"
+            );
+            assert!((profile.usd(tokens) - usd).abs() < 1e-12, "{name}");
+        }
     }
 }
