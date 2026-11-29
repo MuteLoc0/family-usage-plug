@@ -42,9 +42,9 @@ function printSummary(view, pool = 'all') {
   for (const entry of pools) {
     if (!entry.members?.length) continue;
     console.log('\n' + entry.pool_label);
-    table(['Member', 'API USD', 'API CNY', 'Benchmark', 'Normalized', 'Last active'], entry.members.map((member) => [
+    table(['Member', 'API USD', 'API CNY', 'Benchmark', 'Tracked share', 'Last active'], entry.members.map((member) => [
       member.display_name, usd(member.cost_usd), cny(member.cost_cny),
-      pct(member.benchmark_pct), pct(member.normalized_share_pct), date(member.last_active_at),
+      pct(member.benchmark_pct), entry.tracked_cost_usd > 0 ? pct(member.relative_share_pct) : '—', date(member.last_active_at),
     ]), [1, 2, 3, 4]);
   }
 }

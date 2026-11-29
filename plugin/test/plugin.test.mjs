@@ -542,29 +542,29 @@ test('direct CLI config, status, pricing, and forced sync share the same local s
   assert.match((await cli('history')).stdout, /No archived weekly reports/);
 });
 
-test('Sidecar handles masked configuration, manual refresh, history, pricing and quota writes', async (t) => {
+test('Sidecar handles masked configuration, manual refresh, history, and read-only server pricing', async (t) => {
   const { dataDir, env } = workspace(t);
   const calls = [];
   const now = Date.now();
   const pricing = structuredClone(DEFAULT_PRICING_CONFIG);
+  pricing.version = 3;
+  pricing.usd_to_cny = 7;
+  pricing.weekly_quota_usd = { gemini: 130, claude_gpt: 170 };
+  pricing.plan_hint = 'Family Plan';
   const server = await jsonServer(t, (req, body, json) => {
     calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
     if (req.url === '/health') return json({ status: 'ok' });
     if (req.url === '/api/v1/config') return json({ pricing_config: pricing });
     if (req.url.startsWith('/api/v1/history?')) return json({ cycles: [{ cycle_id: 17 }] });
     if (req.url === '/api/v1/history/17') return json({ cycle_id: 17, members: [] });
-    if (req.url.endsWith('/pricing')) {
-      Object.assign(pricing, body, { version: pricing.version + 1 });
-    }
-    if (req.url.endsWith('/quota-budget')) {
-      Object.assign(pricing, body, { version: pricing.version + 1 });
-    }
     return json({ pricing_config: pricing, summary: summary(now) });
   });
 
   const sidecar = createFamilyService({ env, dataDir });
   t.after(() => sidecar.stop());
   assert.equal(sidecar.state().configured, false);
+  assert.equal(sidecar.pricing, undefined);
+  assert.equal(sidecar.quotaBudget, undefined);
   const local = await sidecar.save({ serverUrl: server, groupToken: token, nickname: 'A', syncIntervalSec: 45, test: true });
   assert.equal(local.connection.authenticated, true);
   assert.equal(local.config.syncIntervalSec, 45);
@@ -576,15 +576,10 @@ test('Sidecar handles masked configuration, manual refresh, history, pricing and
   assert.equal((await sidecar.history({ pool: 'gemini' })).cycles[0].cycle_id, 17);
   assert.equal((await sidecar.historyDetail({ cycleId: '17' })).cycle_id, 17);
 
-  const pricingBody = { usd_to_cny: 7, models: pricing.models };
-  assert.equal((await sidecar.pricing(pricingBody)).pricing_config.usd_to_cny, 7);
-  const budgetBody = { weekly_quota_usd: { gemini: 130, claude_gpt: 170 }, plan_hint: 'Family Plan' };
-  assert.equal((await sidecar.quotaBudget(budgetBody)).pricing_config.weekly_quota_usd.claude_gpt, 170);
   assert.equal(sidecar.state().pricing_config.version, 3);
-  assert.deepEqual(calls.filter(({ method }) => method === 'PUT'), [
-    { method: 'PUT', url: '/api/v1/config/pricing', auth: 'Bearer ' + token, body: pricingBody },
-    { method: 'PUT', url: '/api/v1/config/quota-budget', auth: 'Bearer ' + token, body: budgetBody },
-  ]);
+  assert.equal(sidecar.state().pricing_config.usd_to_cny, 7);
+  assert.equal(sidecar.state().pricing_config.weekly_quota_usd.claude_gpt, 170);
+  assert.deepEqual(calls.filter(({ method }) => method === 'PUT'), []);
   await assert.rejects(sidecar.save({ syncIntervalSec: 5 }), /between 30/);
   assert.equal((await sidecar.save({ enabled: false })).config.enabled, false);
   assert.equal((await sidecar.refresh()).status, 'disabled');

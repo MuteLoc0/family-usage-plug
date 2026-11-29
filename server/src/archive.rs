@@ -332,7 +332,7 @@ fn markdown(detail: &Detail) -> String {
         return text;
     }
     text.push_str(
-        "| 成员 | API USD | API CNY | 周基准占比 | 归一化份额 | 输入 | 缓存读取 | 输出 | 事件数 |\n\
+        "| 成员 | API USD | API CNY | 周基准占比 | 已追踪占比 | 输入 | 缓存读取 | 输出 | 事件数 |\n\
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
     );
     for member in &pool.members {
@@ -350,7 +350,7 @@ fn markdown(detail: &Detail) -> String {
             member.cost_usd,
             member.cost_cny,
             member.benchmark_pct,
-            optional_pct(member.normalized_share_pct),
+            optional_pct((pool.tracked_cost_usd > 0.0).then_some(member.relative_share_pct)),
             member.input_tokens,
             member.cache_read_tokens,
             member.output_tokens,

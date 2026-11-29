@@ -15,8 +15,6 @@ app.api('/api/history', service.history, 'GET');
 app.api('/api/history/detail', service.historyDetail, 'GET');
 app.api('/api/config', service.save, 'POST');
 app.api('/api/config/test', service.test, 'POST');
-app.api('/api/server/pricing', service.pricing, 'POST');
-app.api('/api/server/quota-budget', service.quotaBudget, 'POST');
 
 await app.run();
 void service.start();

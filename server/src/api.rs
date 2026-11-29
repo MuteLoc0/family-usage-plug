@@ -1,15 +1,19 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, RwLock},
+};
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, Query, Request, State as ExtractState, rejection::JsonRejection,
+        ConnectInfo, DefaultBodyLimit, Path, Query, Request, State as ExtractState,
+        rejection::JsonRejection,
     },
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -79,12 +83,16 @@ impl State {
 }
 
 pub fn router(state: State) -> Router {
+    let config_writes = Router::new()
+        .route("/config", put(update_config))
+        .route("/config/pricing", put(update_pricing))
+        .route("/config/quota-budget", put(update_budget))
+        .route_layer(middleware::from_fn(require_local_config_write));
     let api = Router::new()
         .route("/sync", post(sync))
         .route("/summary", get(hot_summary))
-        .route("/config", get(get_config).put(update_config))
-        .route("/config/pricing", axum::routing::put(update_pricing))
-        .route("/config/quota-budget", axum::routing::put(update_budget))
+        .route("/config", get(get_config))
+        .merge(config_writes)
         .route("/history", get(history))
         .route("/history/{cycle_id}", get(history_detail))
         .route("/history/{cycle_id}/export", post(export_history))
@@ -96,6 +104,37 @@ pub fn router(state: State) -> Router {
         .route("/health", get(health))
         .nest("/api/v1", api)
         .with_state(state)
+}
+
+async fn require_local_config_write(request: Request, next: Next) -> Response {
+    if is_direct_loopback(&request) {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "message": "Pricing and quota benchmarks can only be modified locally on the server host",
+            })),
+        )
+            .into_response()
+    }
+}
+
+fn is_direct_loopback(request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback())
+        && ![
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "cf-connecting-ip",
+            "true-client-ip",
+        ]
+        .iter()
+        .any(|header| request.headers().contains_key(*header))
 }
 
 async fn authenticate(
@@ -351,4 +390,51 @@ async fn export_history(
             Ok(Json(export))
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::HeaderValue};
+
+    #[test]
+    fn local_config_writes_require_a_loopback_tcp_peer() {
+        let mut request = Request::new(Body::empty());
+        assert!(!is_direct_loopback(&request));
+
+        for (addr, allowed) in [
+            ("127.0.0.1:1234", true),
+            ("[::1]:1234", true),
+            ("[::ffff:127.0.0.1]:1234", true),
+            ("10.77.0.2:1234", false),
+            ("192.168.31.50:1234", false),
+            ("[::ffff:10.77.0.2]:1234", false),
+        ] {
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(addr.parse::<SocketAddr>().unwrap()));
+            assert_eq!(is_direct_loopback(&request), allowed, "{addr}");
+        }
+    }
+
+    #[test]
+    fn local_config_writes_reject_proxy_headers_even_when_empty() {
+        let mut request = Request::new(Body::empty());
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))));
+        for header in [
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "cf-connecting-ip",
+            "true-client-ip",
+        ] {
+            request
+                .headers_mut()
+                .insert(header, HeaderValue::from_static(""));
+            assert!(!is_direct_loopback(&request), "{header}");
+            request.headers_mut().remove(header);
+        }
+    }
 }

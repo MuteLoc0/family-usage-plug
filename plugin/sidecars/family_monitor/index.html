@@ -51,30 +51,7 @@
     </section>
 
     <section id="pricing" class="panel" aria-label="单价与基准" hidden>
-      <form id="budget-form" class="card form-card">
-        <h2>周额度基准</h2>
-        <div class="field-grid">
-          <label>Gemini Models（USD）<input name="gemini" type="number" min="0.01" step="any" required></label>
-          <label>Claude &amp; GPT（USD）<input name="claude_gpt" type="number" min="0.01" step="any" required></label>
-          <label>套餐名称<input name="plan_hint" type="text"></label>
-        </div>
-        <div class="actions"><button class="primary" type="submit">保存周基准</button></div>
-      </form>
-      <form id="pricing-form" class="card form-card">
-        <h2>模型 API 单价</h2>
-        <p class="muted">单位为 USD / 百万 Token。按表格顺序匹配，默认规则放在最后。</p>
-        <label class="short-field">USD 兑 CNY<input name="usd_to_cny" type="number" min="0.01" step="any" required></label>
-        <div class="table-scroll">
-          <table class="pricing-table">
-            <thead><tr><th scope="col">规则 / 模型</th><th scope="col">额度池 / 匹配词</th><th scope="col">输入</th><th scope="col">缓存读取</th><th scope="col">输出</th><th scope="col">操作</th></tr></thead>
-            <tbody id="pricing-rows"></tbody>
-          </table>
-        </div>
-        <div class="actions">
-          <button type="button" id="add-model">添加规则</button>
-          <button class="primary" type="submit">保存模型单价</button>
-        </div>
-      </form>
+      <div id="pricing-content"></div>
     </section>
 
     <section id="settings" class="panel" aria-label="设置" hidden>

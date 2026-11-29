@@ -14,9 +14,9 @@ This document is the single source of truth shared between the **Rust Server (`s
    - Verified against Antigravity LS RPC (`RetrieveUserQuotaSummary`): each pool can have a distinct `resetTime` (rolling 7-day window per pool). Therefore, weekly cycles, official remaining fractions, weekly USD benchmarks, consensus reset times, and archives are maintained **per pool**, plus a combined family overview across active pools.
 4. **Strict UTC Everywhere Internally**: All timestamps in client collection, JSON payloads, SQLite storage, and cycle boundary checks MUST be UTC (RFC3339 `...Z` in JSON, `i64` UTC epoch milliseconds in SQLite). Local timezone formatting happens strictly in UI and CLI display layers.
 5. **Privacy Hard Constraint**: Never upload conversation text, prompts, assistant outputs, local file paths, workspace paths, or raw email addresses. Only member identity (`member_id`, Antigravity `userStatus.name` as `display_name` — unmasked since this plugin is for trusted family members — with optional custom nickname override), hashed conversation IDs (`conv_id_hash`), model names, token counts, API-equivalent costs, and quota metadata are transmitted.
-6. **Model API Pricing Synchronization & Config APIs**:
+6. **Model API Pricing Synchronization & Server-Local Config APIs**:
    - Server holds the authoritative **Model API Pricing Table** (`models[]`, `usd_to_cny`) and **Weekly Quota USD Benchmarks** (`weekly_quota_usd: { gemini, claude_gpt }`, default `120.0` each for Google AI Pro).
-   - Server exposes dedicated write endpoints for both (`PUT /api/v1/config/pricing`, `PUT /api/v1/config/quota-budget`, and unified `PUT /api/v1/config`).
+   - Server exposes dedicated write endpoints (`PUT /api/v1/config/pricing`, `PUT /api/v1/config/quota-budget`, and unified `PUT /api/v1/config`) restricted to **direct server-local loopback requests** (`127.0.0.1` / `::1`, rejecting non-loopback peers and requests carrying reverse-proxy forwarding headers with `403 Forbidden`). Client plugins (Sidecar / CLI / MCP) display pricing and benchmarks strictly read-only.
    - Client and server exchange pricing & API calculation values on every sync: client uploads raw tokens + `model_name` + `client_cost_usd` breakdown + `client_pricing_version`; server computes canonical USD/CNY using its authoritative pricing table, returns `pricing_config` + per-model API value breakdowns (`by_model`), and client adopts the server's authoritative pricing table locally.
 
 ---
@@ -386,12 +386,14 @@ Returns `200 OK`:
             "cost_usd": 31.44,
             "cost_cny": 227.94,
             "benchmark_pct": 26.20,
+            "relative_share_pct": 60.0,
             "normalized_share_pct": 32.4693
           },
           "claude_gpt": {
             "cost_usd": 13.56,
             "cost_cny": 98.31,
             "benchmark_pct": 11.30,
+            "relative_share_pct": 60.27,
             "normalized_share_pct": 11.05
           }
         }
@@ -410,9 +412,10 @@ Note: If a pool has no active cycle yet, `pools.<pool_id>` is still present with
 - `POST /api/v1/history/:cycle_id/export?format=json|markdown`:
   Regenerates both `history/*.json` and `history/*.md` on disk for that cycle (works for both archived and active cycles on demand!) and returns `{ "cycle_id": ..., "json_path": "...", "markdown_path": "...", "markdown": "..." }`.
 
-### 4.5 Configuration & Reserved Write Endpoints
-- `GET /api/v1/config` — Returns `{ "server_utc": "...", "pricing_config": PricingConfig }`.
-- `PUT /api/v1/config/pricing` — Reserved write API for the model API pricing table:
+### 4.5 Configuration & Server-Local Write Endpoints
+- `GET /api/v1/config` — Returns `{ "server_utc": "...", "pricing_config": PricingConfig }` (accessible to authenticated remote clients).
+- Write endpoints (`PUT /api/v1/config/pricing`, `PUT /api/v1/config/quota-budget`, `PUT /api/v1/config`) require BOTH valid `Authorization: Bearer <group_token>` AND a **direct server-local loopback peer** (`127.0.0.1`, `::1`, or `::ffff:127.0.0.1`) with NO reverse-proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`). Remote or proxied write requests receive `403 Forbidden` with `{ "error": "forbidden", "message": "Pricing and quota benchmarks can only be modified locally on the server host" }`.
+- `PUT /api/v1/config/pricing` — Server-local write API for the model API pricing table:
   Request body:
   ```json
   {
@@ -473,7 +476,7 @@ Note: If a pool has no active cycle yet, `pools.<pool_id>` is still present with
      2. Write frozen member rows into `cycle_member_archives` and `status = 'archived'`, `archived_at_ms = now_ms`.
      3. Generate human-readable archive files under `<data_dir>/history/`:
         - `<pool_id>_<YYYY-MM-DD>_to_<YYYY-MM-DD>_c<cycle_id>.json`
-        - `<pool_id>_<YYYY-MM-DD>_to_<YYYY-MM-DD>_c<cycle_id>.md` (clean Markdown report with UTC window, official consumed %, benchmark USD, member table showing API USD/CNY, benchmark %, normalized share %, tokens, and unattributed loss).
+        - `<pool_id>_<YYYY-MM-DD>_to_<YYYY-MM-DD>_c<cycle_id>.md` (clean Markdown report with UTC window, official consumed %, benchmark USD, member table showing API USD/CNY, benchmark %, tracked relative share % summing to 100%, tokens, and unattributed loss).
      4. Open new `active` cycle chained contiguously (`last_reset_at_ms = prev.next_reset_at_ms` for consecutive rollovers, or `new_next_reset_at_ms - 7d` after a multi-week gap).
 6. **Delayed / Offline Event Routing**:
    - Incoming event `occurred_at_ms` is matched against cycles for `event.pool_id`:
@@ -540,8 +543,8 @@ Environment variables & CLI flags (CLI overrides env):
    - UI exposes:
      - Header with current UTC-aligned weekly cycle range & next reset countdown (formatted in local timezone), last sync time, and **Manual Refresh (`立即刷新`)** button (bypasses 5-min throttle).
      - Pool switcher: `总览` / `Gemini Models` / `Claude & GPT`.
-     - Core cards: Family official weekly consumption, tracked API value (USD/CNY), unattributed loss, member comparison table (`tabular-nums`, API value USD/CNY, benchmark %, normalized share %, per-model expandable details).
-     - Collapsible/tabbed views: **历史周记录** (archived cycles), **模型单价与周基准** (displays & allows updating server's model API pricing table via `PUT /api/v1/config/pricing` and weekly quota USD budget via `PUT /api/v1/config/quota-budget`), and **连接设置** (server domain or `ip:port`, connectivity test, `groupToken`, nickname, sync interval).
+     - Core cards: Family official weekly consumption, tracked API value (USD/CNY), unattributed loss, member comparison table (`tabular-nums`, API value USD/CNY, benchmark %, tracked share % summing to 100% per pool, per-model expandable details).
+     - Collapsible/tabbed views: **历史周记录** (archived cycles), **单价与基准** (strictly read-only display of server's authoritative model API pricing table and weekly quota USD benchmarks), and **连接设置** (server domain or `ip:port`, connectivity test, `groupToken`, nickname, sync interval).
 6. **`agy` CLI Support**:
    - `mcp_config.json` registers `bin/mcp_server.mjs` (zero-dependency JSON-RPC 2.0 stdio MCP server) exposing:
      - `family_usage_summary`

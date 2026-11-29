@@ -1,7 +1,7 @@
 import { isConfigured, loadConfig, normalizeServerUrl, saveConfig, testServerConnection } from '../../shared/config.mjs';
 import { lockIsHeld, resolveDataDir } from '../../shared/store.mjs';
 import {
-  clientView, getHistory, getHistoryDetail, syncNow, updateServerPricing, updateServerQuotaBudget,
+  clientView, getHistory, getHistoryDetail, syncNow,
 } from '../../shared/sync_client.mjs';
 
 export function createFamilyService({ env = process.env, dataDir = resolveDataDir(env) } = {}) {
@@ -57,7 +57,5 @@ export function createFamilyService({ env = process.env, dataDir = resolveDataDi
       }
       return testServerConnection(serverUrl, groupToken);
     },
-    pricing: (data) => updateServerPricing(dataDir, data),
-    quotaBudget: (data) => updateServerQuotaBudget(dataDir, data),
   };
 }

@@ -6,7 +6,7 @@ import { collectToOutbox, priceEvent } from './collector.mjs';
 import { isConfigured, loadConfig, requestServer } from './config.mjs';
 import { clientKind, newDeviceId, resolveMember, sha256 } from './identity.mjs';
 import { commitLocalObservation, readLocalObservation } from './ls_client.mjs';
-import { DEFAULT_PRICING_CONFIG, loadPricingConfig, pushPricing, pushQuotaBudget, savePricingConfig } from './pricing.mjs';
+import { DEFAULT_PRICING_CONFIG, loadPricingConfig, savePricingConfig } from './pricing.mjs';
 import {
   acquireLock, POOLS, readJson, readOutbox, readSyncState, resolveAppDataDirs, resolveDataDir,
   withStateLock, writeJson, writeOutbox, writeSyncState,
@@ -267,29 +267,4 @@ export function getHistory(dataDir, { pool = 'all', limit = 52 } = {}) {
 export function getHistoryDetail(dataDir, cycleId) {
   if (!/^[1-9]\d*$/.test(String(cycleId))) throw new Error('Invalid cycle ID.');
   return cachedHistory(dataDir, '/api/v1/history/' + cycleId);
-}
-
-async function updateServerSettings(dataDir, update, body) {
-  const release = acquireLock(dataDir, 'sync.lock');
-  if (!release) throw new Error('A sync is in progress. Try again shortly.');
-  try {
-    const config = requireConnection(dataDir);
-    const scope = scopeOf(config);
-    const response = await update(config, body);
-    await withStateLock(dataDir, () => {
-      if (scopeOf(loadConfig(dataDir)) !== scope) throw new Error('The server connection changed during the request.');
-      adoptServerResult(dataDir, readSyncState(dataDir), scope, response);
-    });
-    return { pricing_config: response.pricing_config, summary: response.summary };
-  } finally {
-    release();
-  }
-}
-
-export function updateServerPricing(dataDir, body) {
-  return updateServerSettings(dataDir, pushPricing, body);
-}
-
-export function updateServerQuotaBudget(dataDir, body) {
-  return updateServerSettings(dataDir, pushQuotaBudget, body);
 }

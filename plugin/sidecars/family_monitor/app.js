@@ -10,11 +10,39 @@ const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[c]);
 
+function syncTheme() {
+  const root = document.documentElement;
+  const hostBg = getComputedStyle(root).getPropertyValue('--background').trim();
+  if (!hostBg) {
+    const dark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    root.dataset.theme = dark ? 'dark' : 'light';
+    return;
+  }
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background)';
+  root.appendChild(probe);
+  const color = getComputedStyle(probe).color;
+  probe.remove();
+  const nums = (color.match(/[\d.]+/g) || []).map(Number);
+  if (nums.length < 3) return;
+  const scale = color.startsWith('color(') ? 1 : 255;
+  const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  root.dataset.theme = lum < 0.5 ? 'dark' : 'light';
+}
+syncTheme();
+new MutationObserver(syncTheme).observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ['style', 'class'],
+});
+window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', syncTheme);
+
 let state;
 let panel = 'usage';
 let pool = 'all';
 let refreshing = false;
 let usageSignature;
+let pricingSignature;
 let historyRequest = 0;
 let detailRequest = 0;
 
@@ -119,17 +147,36 @@ function modelTable(models, title) {
   </div>`;
 }
 
-function memberTable(members, pools, prefix) {
+function trackedShareValue(entry, poolTrackedUsd) {
+  if (!Number.isFinite(poolTrackedUsd) || poolTrackedUsd <= 0) return null;
+  if (Number.isFinite(entry?.relative_share_pct)) return entry.relative_share_pct;
+  if (Number.isFinite(entry?.cost_usd)) return (entry.cost_usd / poolTrackedUsd) * 100;
+  return null;
+}
+
+function memberTable(members, pools, prefix, poolTrackedUsd) {
   if (!members?.length) return empty('本周暂无成员用量。');
   const overall = Boolean(pools);
-  const detailCells = (member, name) => overall
+  const benchmarkCells = (member) => overall
     ? Object.entries(labels).filter(([id]) => member.by_pool?.[id]).map(([id, label]) => (
-      `<div class="for-pool"><span class="muted">${escape(label)}</span> ${percent(member.by_pool[id][name])}</div>`
+      `<div class="for-pool"><span class="muted">${escape(label)}</span> ${percent(member.by_pool[id].benchmark_pct)}</div>`
     )).join('') || '—'
-    : percent(member[name]);
+    : percent(member.benchmark_pct);
+  const shareCells = (member) => overall
+    ? Object.entries(labels).filter(([id]) => member.by_pool?.[id]).map(([id, label]) => {
+      const share = trackedShareValue(member.by_pool[id], pools[id]?.tracked_cost_usd);
+      return `<div class="for-pool"><span class="muted">${escape(label)}</span> ${percent(share)}</div>`;
+    }).join('') || '—'
+    : percent(trackedShareValue(member, poolTrackedUsd));
 
   return `<div class="card table-scroll"><table>
-    <thead><tr><th>成员</th><th class="num">API 等价价值</th><th class="num">周基准推算</th><th class="num">官方归一化分摊</th><th class="num">最近活跃</th></tr></thead>
+    <thead><tr>
+      <th>成员</th>
+      <th class="num">API 等价价值</th>
+      <th class="num" title="按服务端周满额基准推算的百分比">周基准推算</th>
+      <th class="num" title="该成员占当前池已追踪总用量的比例（所有成员合计 100%）">已追踪占比</th>
+      <th class="num">最近活跃</th>
+    </tr></thead>
     <tbody>${members.map((member, index) => {
       const details = overall ? Object.entries(labels).map(([id, label]) => {
         const row = pools[id]?.members?.find((entry) => entry.member_id === member.member_id);
@@ -139,8 +186,8 @@ function memberTable(members, pools, prefix) {
       return `<tr class="member">
         <td>${details ? `<button class="member-toggle" type="button" aria-expanded="false" aria-controls="${id}">${escape(member.display_name)}</button>` : escape(member.display_name)}</td>
         <td class="num">${money(member.cost_usd ?? member.total_cost_usd)} <span class="muted">/</span> ${money(member.cost_cny ?? member.total_cost_cny, '¥')}</td>
-        <td class="num">${detailCells(member, 'benchmark_pct')}</td>
-        <td class="num">${detailCells(member, 'normalized_share_pct')}</td>
+        <td class="num">${benchmarkCells(member)}</td>
+        <td class="num">${shareCells(member)}</td>
         <td class="num">${date(member.last_active_at)}</td>
       </tr>${details ? `<tr id="${id}" class="member-detail" hidden><td colspan="5">${details}</td></tr>` : ''}`;
     }).join('')}</tbody>
@@ -168,7 +215,7 @@ function renderUsage() {
     <div class="metric-grid">${selected.map((id) => metricCard(pools[id], id)).join('')}</div>`;
   const members = pool === 'all' ? overall?.members : pools[pool]?.members;
   $('members').innerHTML = '<div class="section-heading"><h2>成员用量</h2></div>'
-    + memberTable(members, pool === 'all' ? pools : null, pool);
+    + memberTable(members, pool === 'all' ? pools : null, pool, pool === 'all' ? null : pools[pool]?.tracked_cost_usd);
   for (const id of open) {
     const button = $('members').querySelector(`[aria-controls="${id}"]`);
     if (button) toggleMember(button);
@@ -193,33 +240,51 @@ function fillSettings() {
   form.enabled.checked = config.enabled;
 }
 
-function rowHtml(model) {
-  const field = (name, value, label, type = 'text') => `<input aria-label="${label}" name="${name}"
-    type="${type}" value="${escape(value)}" ${type === 'number' ? 'min="0" step="any" required' : (name === 'patterns' ? '' : 'required')}>`;
-  const fallback = model.key === 'default';
-  const options = Object.entries(labels).map(([id, label]) =>
-    `<option value="${id}" ${id === model.pool_id ? 'selected' : ''}>${escape(label)}</option>`).join('');
-  return `<tr data-default="${fallback}">
-    <td>${field('key', model.key, '规则键')}${field('label', model.label, '模型标签')}</td>
-    <td><select name="pool_id" aria-label="额度池">${options}</select>${field('patterns', model.patterns.join(', '), '匹配词，以逗号分隔')}</td>
-    <td>${field('input_per_1m', model.input_per_1m, '输入单价', 'number')}</td>
-    <td>${field('cache_read_per_1m', model.cache_read_per_1m, '缓存读取单价', 'number')}</td>
-    <td>${field('output_per_1m', model.output_per_1m, '输出单价', 'number')}</td>
-    <td>${fallback ? '<span class="muted">默认规则</span>' :
-      '<button type="button" data-rule="up" aria-label="上移规则">上移</button><button type="button" data-rule="remove">删除</button>'}</td>
-  </tr>`;
-}
-
-function fillPricing() {
+function renderPricing() {
   if (!state) return;
   const pricing = state.pricing_config;
-  const budgetForm = $('budget-form').elements;
-  for (const id of Object.keys(labels)) budgetForm[id].value = pricing.weekly_quota_usd[id];
-  budgetForm.plan_hint.value = pricing.plan_hint || '';
-  $('pricing-form').elements.usd_to_cny.value = pricing.usd_to_cny;
-  $('pricing-rows').innerHTML = pricing.models.map(rowHtml).join('');
-  $('pricing-form').querySelector('button[type=submit]').disabled = !state.configured;
-  $('budget-form').querySelector('button[type=submit]').disabled = !state.configured;
+  const signature = JSON.stringify([state.configured, pricing]);
+  if (signature === pricingSignature) return;
+  pricingSignature = signature;
+  const models = pricing?.models || [];
+  const updated = pricing?.updated_at ? ` · 更新于 ${date(pricing.updated_at)}` : '';
+  const sourceHint = state.configured ? '' : '（当前尚未连接服务器，显示为本地默认参考值。）';
+  $('pricing-content').innerHTML = `
+    <p class="readonly-banner"><strong>只读展示</strong> · 单价与周基准仅支持在服务端本机修改，客户端同步后自动生效。${escape(sourceHint)}</p>
+    <section class="card form-card">
+      <h2>周额度基准与汇率</h2>
+      <dl class="kv-grid">
+        <div class="kv-item"><dt>Gemini Models 周基准</dt><dd>${money(pricing?.weekly_quota_usd?.gemini)}</dd></div>
+        <div class="kv-item"><dt>Claude &amp; GPT 周基准</dt><dd>${money(pricing?.weekly_quota_usd?.claude_gpt)}</dd></div>
+        <div class="kv-item"><dt>USD 兑 CNY</dt><dd>${Number.isFinite(pricing?.usd_to_cny) ? pricing.usd_to_cny : '—'}</dd></div>
+        <div class="kv-item"><dt>套餐名称</dt><dd>${escape(pricing?.plan_hint || '—')}</dd></div>
+        <div class="kv-item"><dt>配置版本</dt><dd>v${escape(pricing?.version ?? '—')}<span class="unit">${escape(updated.replace(/^ · /, ''))}</span></dd></div>
+      </dl>
+    </section>
+    <section class="card form-card">
+      <h2>模型 API 单价</h2>
+      <p class="muted">单位为 USD / 百万 Token。按表格顺序匹配，默认规则放在最后。</p>
+      <div class="table-scroll">
+        <table>
+          <thead><tr>
+            <th scope="col">规则 / 模型</th>
+            <th scope="col">额度池</th>
+            <th scope="col">匹配词</th>
+            <th scope="col" class="num">输入</th>
+            <th scope="col" class="num">缓存读取</th>
+            <th scope="col" class="num">输出</th>
+          </tr></thead>
+          <tbody>${models.map((model) => `<tr>
+            <td><strong>${escape(model.label)}</strong><span class="rule-key">${escape(model.key)}</span></td>
+            <td>${escape(labels[model.pool_id] || model.pool_id)}</td>
+            <td class="pattern-cell">${model.key === 'default' ? '默认兜底规则' : escape((model.patterns || []).join('、') || '—')}</td>
+            <td class="num">${money(model.input_per_1m, '$', 3)}</td>
+            <td class="num">${money(model.cache_read_per_1m, '$', 3)}</td>
+            <td class="num">${money(model.output_per_1m, '$', 3)}</td>
+          </tr>`).join('')}</tbody>
+        </table>
+      </div>
+    </section>`;
 }
 
 async function loadHistory() {
@@ -256,7 +321,7 @@ async function showHistoryDetail(cycleId) {
     const cycle = await api('/api/history/detail?' + new URLSearchParams({ cycleId }));
     if (request !== detailRequest) return;
     detail.innerHTML = '<div class="metric-grid">' + metricCard(cycle, cycle.pool_id, false) + '</div>'
-      + (cycle.members?.length ? memberTable(cycle.members, null, 'history') : empty('这份周报暂无成员用量。'));
+      + (cycle.members?.length ? memberTable(cycle.members, null, 'history', cycle.tracked_cost_usd) : empty('这份周报暂无成员用量。'));
     if (cycle.cached) notify('当前显示上次读取的周报详情。');
   } catch (err) {
     if (request === detailRequest) detail.innerHTML = empty(err.message);
@@ -273,7 +338,7 @@ function openPanel(next) {
   notify('');
   if (next === 'usage') renderUsage();
   if (next === 'settings') fillSettings();
-  if (next === 'pricing') fillPricing();
+  if (next === 'pricing') renderPricing();
   if (next === 'history') void loadHistory();
 }
 
@@ -282,6 +347,7 @@ async function loadState() {
   state = await api('/api/state');
   renderStatus();
   if (panel === 'usage') renderUsage();
+  if (panel === 'pricing') renderPricing();
   if (initial && panel !== 'usage') openPanel(panel);
 }
 
@@ -318,6 +384,7 @@ $('refresh').addEventListener('click', (event) => busy(event.currentTarget, '刷
     const result = await api('/api/refresh', {});
     state = result;
     renderUsage();
+    if (panel === 'pricing') renderPricing();
     if (!result.ok) notify(result.error || (result.status === 'busy' ? '同步正在进行。' : '当前无法同步。'), true);
   } finally {
     refreshing = false;
@@ -343,55 +410,6 @@ $('settings-form').addEventListener('submit', (event) => {
 });
 
 $('history-pool').addEventListener('change', () => { void loadHistory(); });
-
-$('budget-form').addEventListener('submit', (event) => {
-  event.preventDefault();
-  const form = event.currentTarget.elements;
-  void busy(event.submitter, '保存中…', async () => {
-    await api('/api/server/quota-budget', {
-      weekly_quota_usd: { gemini: Number(form.gemini.value), claude_gpt: Number(form.claude_gpt.value) },
-      plan_hint: form.plan_hint.value,
-    });
-    await loadState();
-    notify('周基准已保存。');
-  });
-});
-
-$('pricing-form').addEventListener('submit', (event) => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const models = [...$('pricing-rows').rows].map((row) => {
-    const value = (name) => row.querySelector(`[name="${name}"]`).value;
-    return {
-      key: value('key').trim(), label: value('label').trim(), pool_id: value('pool_id'),
-      patterns: value('patterns').split(',').map((pattern) => pattern.trim()).filter(Boolean),
-      input_per_1m: Number(value('input_per_1m')),
-      cache_read_per_1m: Number(value('cache_read_per_1m')),
-      output_per_1m: Number(value('output_per_1m')),
-    };
-  });
-  void busy(event.submitter, '保存中…', async () => {
-    await api('/api/server/pricing', { usd_to_cny: Number(form.elements.usd_to_cny.value), models });
-    await loadState();
-    fillPricing();
-    notify('模型单价已保存。');
-  });
-});
-
-$('add-model').addEventListener('click', () => {
-  const model = { key: '', label: '', pool_id: 'gemini', patterns: [], input_per_1m: 0, cache_read_per_1m: 0, output_per_1m: 0 };
-  const rows = $('pricing-rows');
-  const fallback = rows.querySelector('[data-default="true"]');
-  if (fallback) fallback.insertAdjacentHTML('beforebegin', rowHtml(model));
-  else rows.insertAdjacentHTML('beforeend', rowHtml(model));
-});
-
-$('pricing-rows').addEventListener('click', (event) => {
-  const action = event.target.closest('[data-rule]')?.dataset.rule;
-  const row = event.target.closest('tr');
-  if (action === 'remove') row.remove();
-  if (action === 'up' && row.previousElementSibling) row.previousElementSibling.before(row);
-});
 
 loadState().catch((err) => notify(err.message, true));
 setInterval(() => { if (!refreshing) loadState().catch((err) => notify(err.message, true)); }, 5000);

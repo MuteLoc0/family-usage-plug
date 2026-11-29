@@ -6,7 +6,7 @@ mod db;
 mod pricing;
 mod summary;
 
-use std::error::Error;
+use std::{error::Error, net::SocketAddr};
 
 fn main() {
     if let Err(error) = run() {
@@ -30,14 +30,17 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        axum::serve(listener, api::router(state))
-            .with_graceful_shutdown(async move {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = terminate.recv() => {},
-                }
-            })
-            .await?;
+        axum::serve(
+            listener,
+            api::router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            }
+        })
+        .await?;
         Ok(())
     })
 }

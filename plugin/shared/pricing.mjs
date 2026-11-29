@@ -1,6 +1,5 @@
 import { join } from 'node:path';
 import { readJson, writeJson } from './store.mjs';
-import { requestServer } from './config.mjs';
 
 export const DEFAULT_PRICING_CONFIG = {
   version: 1,
@@ -77,12 +76,4 @@ export function computeTokenCost(tokens, modelName, pricing = DEFAULT_PRICING_CO
     total_usd,
     total_cny: total_usd * pricing.usd_to_cny,
   };
-}
-
-export function pushPricing(config, { usd_to_cny, models }) {
-  return requestServer(config, '/api/v1/config/pricing', { method: 'PUT', body: { usd_to_cny, models } });
-}
-
-export function pushQuotaBudget(config, { weekly_quota_usd, plan_hint }) {
-  return requestServer(config, '/api/v1/config/quota-budget', { method: 'PUT', body: { weekly_quota_usd, plan_hint } });
 }

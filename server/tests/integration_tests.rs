@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{SocketAddr, TcpStream, UdpSocket},
     path::PathBuf,
     process::{Child, ChildStderr, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -28,6 +28,10 @@ struct Server {
 
 impl Server {
     fn new() -> Self {
+        Self::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    fn bind(bind: SocketAddr) -> Self {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/integration")
             .join(format!(
@@ -36,7 +40,7 @@ impl Server {
                 NEXT_DIR.fetch_add(1, Ordering::Relaxed)
             ));
         fs::create_dir_all(&dir).unwrap();
-        let (process, address, stderr) = Self::start(&dir, &[]);
+        let (process, address, stderr) = Self::start(&dir, bind, &[]);
         Self {
             dir,
             process,
@@ -45,10 +49,16 @@ impl Server {
         }
     }
 
-    fn start(dir: &std::path::Path, args: &[&str]) -> (Child, SocketAddr, BufReader<ChildStderr>) {
+    fn start(
+        dir: &std::path::Path,
+        bind: SocketAddr,
+        args: &[&str],
+    ) -> (Child, SocketAddr, BufReader<ChildStderr>) {
         let mut command = Command::new(BINARY);
         command
-            .args(["--bind", "127.0.0.1:0", "--token", TOKEN, "--data-dir"])
+            .arg("--bind")
+            .arg(bind.to_string())
+            .args(["--token", TOKEN, "--data-dir"])
             .arg(dir)
             .args(args)
             .stderr(Stdio::piped());
@@ -82,7 +92,8 @@ impl Server {
 
     fn restart(&mut self, args: &[&str]) {
         self.stop();
-        (self.process, self.address, self.stderr) = Self::start(&self.dir, args);
+        (self.process, self.address, self.stderr) =
+            Self::start(&self.dir, SocketAddr::new(self.address.ip(), 0), args);
     }
 
     fn stop(&mut self) {
@@ -96,6 +107,17 @@ impl Server {
         path: &str,
         token: Option<&str>,
         body: Option<Value>,
+    ) -> (u16, String) {
+        self.request_with_headers(method, path, token, body, &[])
+    }
+
+    fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
     ) -> (u16, String) {
         let mut stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(3)).unwrap();
         stream
@@ -115,6 +137,9 @@ impl Server {
         }
         if !body.is_empty() {
             write!(stream, "Content-Type: application/json\r\n").unwrap();
+        }
+        for (name, value) in headers {
+            write!(stream, "{name}: {value}\r\n").unwrap();
         }
         write!(stream, "\r\n{body}").unwrap();
         let mut response = String::new();
@@ -264,6 +289,8 @@ fn auth_health_dashboard_and_empty_summary() {
         "历史周记录",
         "localStorage",
         "tabular-nums",
+        "已追踪占比",
+        "单价与周基准仅支持在服务端本机修改，此处仅作只读展示。",
     ] {
         assert!(html.contains(text), "missing {text}");
     }
@@ -333,8 +360,11 @@ fn token_is_required_and_dev_flag_offers_explicit_fallback() {
             .contains("FAMILY_USAGE_TOKEN")
     );
     let server = Server::new();
-    let (mut process, address, _stderr) =
-        Server::start(&server.dir, &["--token=", "--allow-insecure-dev-token"]);
+    let (mut process, address, _stderr) = Server::start(
+        &server.dir,
+        SocketAddr::new(server.address.ip(), 0),
+        &["--token=", "--allow-insecure-dev-token"],
+    );
     let mut client = TcpStream::connect(address).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -683,15 +713,146 @@ fn usage_math_distinguishes_benchmark_normalized_and_unattributed() {
     close_to(&pool(&low)["unattributed_cost_usd"], 42.0);
     close_to(&pool(&low)["unattributed_cost_cny"], 304.5);
     close_to(&pool(&low)["implied_full_usd"], 50.0);
+    close_to(
+        &low["summary"]["overall"]["members"][0]["by_pool"]["gemini"]["relative_share_pct"],
+        100.0,
+    );
     let high = server.sync("Bob", vec![], vec![event(2, BEFORE, 8_000_000)]);
     close_to(&pool(&high)["tracked_benchmark_pct"], 125.0);
     close_to(&pool(&high)["unattributed_pct"], 0.0);
     close_to(&pool(&high)["members"][0]["normalized_share_pct"], 48.0);
     close_to(&pool(&high)["members"][1]["normalized_share_pct"], 12.0);
     close_to(&pool(&high)["members"][0]["relative_share_pct"], 80.0);
+    let overall_members = high["summary"]["overall"]["members"].as_array().unwrap();
+    for (member, name, share) in [
+        (&overall_members[0], "Bob", 80.0),
+        (&overall_members[1], "Alice", 20.0),
+    ] {
+        assert_eq!(member["display_name"], name);
+        close_to(&member["by_pool"]["gemini"]["relative_share_pct"], share);
+    }
+    let total_share: f64 = overall_members
+        .iter()
+        .map(|member| {
+            member["by_pool"]["gemini"]["relative_share_pct"]
+                .as_f64()
+                .unwrap()
+        })
+        .sum();
+    close_to(&json!(total_share), 100.0);
     close_to(&high["summary"]["overall"]["combined_benchmark_pct"], 125.0);
-    let below_threshold = server.sync("Alice", vec![gemini(BEFORE, RESET, 0.9975, 2)], vec![]);
+    let mut claude_event = event(3, BEFORE, 1_000_000);
+    claude_event["pool_id"] = json!("claude_gpt");
+    claude_event["model_name"] = json!("Claude Opus");
+    let below_threshold = server.sync(
+        "Alice",
+        vec![
+            gemini(BEFORE, RESET, 0.9975, 2),
+            snapshot("claude_gpt", BEFORE, Some(RESET), 0.5, 2),
+        ],
+        vec![claude_event],
+    );
     assert!(pool(&below_threshold)["implied_full_usd"].is_null());
+    let alice = below_threshold["summary"]["overall"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["display_name"] == "Alice")
+        .unwrap();
+    close_to(&alice["by_pool"]["gemini"]["relative_share_pct"], 20.0);
+    close_to(&alice["by_pool"]["claude_gpt"]["relative_share_pct"], 100.0);
+}
+
+fn config_writes() -> [(&'static str, Value); 3] {
+    [
+        ("/api/v1/config", json!({"usd_to_cny": 9})),
+        (
+            "/api/v1/config/pricing",
+            json!({"models": [model("neon", 30.0)]}),
+        ),
+        (
+            "/api/v1/config/quota-budget",
+            json!({"weekly_quota_usd": {"gemini": 40, "claude_gpt": 90}}),
+        ),
+    ]
+}
+
+fn assert_config_writes_forbidden(server: &Server, headers: &[(&str, &str)]) {
+    let before = server.summary();
+    for (path, body) in config_writes() {
+        let (status, response) =
+            server.request_with_headers("PUT", path, Some(TOKEN), Some(body), headers);
+        assert_eq!(status, 403, "{path} with {headers:?}: {response}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&response).unwrap(),
+            json!({
+                "error": "forbidden",
+                "message": "Pricing and quota benchmarks can only be modified locally on the server host"
+            })
+        );
+    }
+    assert_eq!(server.summary(), before);
+    let stored: String = server
+        .db()
+        .query_row(
+            "SELECT value_json FROM server_config WHERE key = 'pricing_config'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap(),
+        before["pricing_config"]
+    );
+}
+
+#[test]
+fn local_config_writes_reject_forwarding_headers_and_require_bearer_auth() {
+    let server = Server::new();
+    for header in [
+        ("X-Forwarded-For", "127.0.0.1"),
+        ("Forwarded", "for=127.0.0.1"),
+        ("X-Real-IP", ""),
+        ("CF-Connecting-IP", "127.0.0.1"),
+        ("True-Client-IP", "127.0.0.1"),
+    ] {
+        assert_config_writes_forbidden(&server, &[header]);
+    }
+    for (path, body) in config_writes() {
+        for token in [None, Some("wrong")] {
+            assert_eq!(
+                server.request("PUT", path, token, Some(body.clone())).0,
+                401,
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_loopback_peers_can_sync_and_read_but_cannot_write_config() {
+    // Resolve the local network interface using the all-hosts multicast route without sending a packet.
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    if probe.connect("224.0.0.1:9").is_err() {
+        eprintln!("Skipping TCP integration check: no non-loopback route");
+        return;
+    }
+    let ip = probe.local_addr().unwrap().ip();
+    assert!(!ip.is_loopback() && !ip.is_unspecified());
+    let server = Server::bind(SocketAddr::new(ip, 0));
+    let first = server.sync("Alice", vec![gemini(BEFORE, RESET, 0.5, 2)], vec![]);
+    let id = cycle_id(&first);
+    let next = server.sync(
+        "Alice",
+        vec![gemini("2026-12-03T08:00:00Z", SECOND_RESET, 0.95, 3)],
+        vec![],
+    );
+    assert_ne!(cycle_id(&next), id);
+    assert_config_writes_forbidden(&server, &[]);
+    server.json("GET", "/api/v1/config", None, 200);
+    server.json("GET", "/api/v1/history", None, 200);
+    assert_eq!(history(&server, id)["cycle_id"], id);
+    server.json("POST", &format!("/api/v1/history/{id}/export"), None, 200);
 }
 
 #[test]
@@ -715,6 +876,7 @@ fn config_puts_validate_reprice_and_survive_restart() {
     assert_eq!(new_pricing["pricing_config"]["version"], 2);
     assert_eq!(new_pricing["pricing_config"]["models"][1]["key"], "default");
     let hot = server.summary();
+    assert_eq!(hot, new_pricing);
     close_to(&pool(&hot)["tracked_cost_cny"], 160.0);
     close_to(&pool(&hot)["by_model"][0]["output_per_1m"], 20.0);
     close_to(&pool(&hot)["members"][0]["by_model"][0]["cost_usd"], 20.0);
@@ -730,9 +892,11 @@ fn config_puts_validate_reprice_and_survive_restart() {
     );
     assert_eq!(budgets["pricing_config"]["version"], 3);
     assert_eq!(cycle_id(&budgets), id);
-    close_to(&pool(&server.summary())["tracked_benchmark_pct"], 50.0);
+    let hot = server.summary();
+    assert_eq!(hot, budgets);
+    close_to(&pool(&hot)["tracked_benchmark_pct"], 50.0);
     close_to(
-        &server.summary()["summary"]["pools"]["claude_gpt"]["benchmark_usd"],
+        &hot["summary"]["pools"]["claude_gpt"]["benchmark_usd"],
         90.0,
     );
 
@@ -746,6 +910,11 @@ fn config_puts_validate_reprice_and_survive_restart() {
     );
     assert_eq!(combined["pricing_config"]["version"], 4);
     close_to(&pool(&combined)["tracked_cost_cny"], 180.0);
+    assert_eq!(server.summary(), combined);
+    assert_eq!(
+        server.json("GET", "/api/v1/config", None, 200)["pricing_config"],
+        combined["pricing_config"],
+    );
 
     for body in [
         json!({"models": []}),
@@ -798,12 +967,21 @@ fn config_puts_validate_reprice_and_survive_restart() {
 #[test]
 fn export_writes_both_formats_for_active_and_archived_cycles() {
     let server = Server::new();
-    let first = server.sync(
-        "Alice",
-        vec![gemini(BEFORE, RESET, 0.3, 2)],
-        vec![event(1, BEFORE, 800_000)],
-    );
+    let first = server.sync("Alice", vec![gemini(BEFORE, RESET, 0.3, 2)], vec![]);
     let id = cycle_id(&first);
+    let empty = server.json(
+        "POST",
+        &format!("/api/v1/history/{id}/export?format=markdown"),
+        None,
+        200,
+    );
+    assert!(
+        empty["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("| Alice | $0.00 | ¥0.00 | 0.00% | — |")
+    );
+    server.sync("Alice", vec![], vec![event(1, BEFORE, 800_000)]);
     let active = server.json(
         "POST",
         &format!("/api/v1/history/{id}/export?format=json"),
@@ -811,7 +989,9 @@ fn export_writes_both_formats_for_active_and_archived_cycles() {
         200,
     );
     assert_eq!(active["cycle_id"], id);
-    assert!(active["markdown"].as_str().unwrap().contains("Alice"));
+    let markdown = active["markdown"].as_str().unwrap();
+    assert!(markdown.contains("周基准占比 | 已追踪占比"));
+    assert!(markdown.contains("| Alice | $12.00 | ¥87.00 | 10.00% | 100.00% |"));
     let json_path = active["json_path"].as_str().unwrap();
     let markdown_path = active["markdown_path"].as_str().unwrap();
     let archived: Value = serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
@@ -853,7 +1033,9 @@ fn export_writes_both_formats_for_active_and_archived_cycles() {
     assert_eq!(archived["cycle_id"], id);
     assert_eq!(archived["json_path"], json_path);
     assert_eq!(archived["markdown_path"], markdown_path);
-    assert!(archived["markdown"].as_str().unwrap().contains("Bob"));
+    let markdown = archived["markdown"].as_str().unwrap();
+    assert!(markdown.contains("周基准占比 | 已追踪占比"));
+    assert!(markdown.contains("| Bob | $3.00 | ¥21.75 | 2.50% | 20.00% |"));
     assert!(fs::metadata(json_path).is_ok());
     assert!(fs::metadata(markdown_path).is_ok());
     server.json("POST", "/api/v1/history/999/export", None, 404);

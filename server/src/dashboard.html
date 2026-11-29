@@ -27,7 +27,7 @@
     --quiet: #232a2d;
     --line: #353f43;
     --ink: #edf1f1;
-    --muted: #a7b3b8;
+    --muted: #b9c4c8;
     --accent: #a4c8c9;
     --selected: #293c40;
     --error: #f0a39e;
@@ -89,6 +89,7 @@ details.panel > div { border-top: 1px solid var(--line); }
 .member-detail .section-title { padding-inline: 0; }
 .member-detail table { border: 1px solid var(--line); }
 .member-detail td { background: var(--panel); }
+.config-note { padding: 12px 16px 0; }
 .config-meta { padding: 12px 16px; display: flex; gap: 12px 24px; flex-wrap: wrap; }
 .history-entry + .history-entry { border-top: 1px solid var(--line); }
 .history-entry > summary { padding: 12px 16px; color: var(--accent); }
@@ -139,7 +140,10 @@ details.panel > div { border-top: 1px solid var(--line); }
     <section id="members" class="panel" aria-label="成员用量"></section>
     <details class="panel">
       <summary>模型单价与周基准</summary>
-      <div id="pricing"></div>
+      <div>
+        <p class="config-note muted">单价与周基准仅支持在服务端本机修改，此处仅作只读展示。</p>
+        <div id="pricing"></div>
+      </div>
     </details>
     <details class="panel" id="history">
       <summary>历史周记录</summary>
@@ -254,7 +258,7 @@ function render() {
   const rows = selected === 'overall' ? summary.overall.members : pool.members;
   byId('members').replaceChildren(
     heading('成员用量', rows.length + ' 人'),
-    memberTable(rows, selected === 'overall', summary.pools),
+    memberTable(rows, pool, summary.pools),
   );
   byId('pricing').replaceChildren(...pricing(data.pricing_config));
   if (byId('history').open) loadHistory();
@@ -328,12 +332,16 @@ function cell(row, value, className, detail) {
   return td;
 }
 
-function memberTable(members, overall, pools) {
+function memberTable(members, pool, pools) {
   if (!members.length) return node('p', '本周期暂无成员用量。', 'empty');
+  const overall = !pool;
+  const memberPct = (member, key, pool) => pct(
+    key === 'relative_share_pct' && pool.tracked_cost_usd <= 0 ? null : member[key],
+  );
   const [scroll, body] = table([
     ['成员'], ['API USD', 'number'], ['API CNY', 'number'],
     ['周基准占比', 'number'],
-    ['归一化份额', 'number'], ['最近活跃'],
+    ['已追踪占比', 'number'], ['最近活跃'],
   ]);
   for (const member of members) {
     const row = body.insertRow();
@@ -365,15 +373,15 @@ function memberTable(members, overall, pools) {
     }
     cell(row, usd.format(overall ? member.total_cost_usd : member.cost_usd), 'number');
     cell(row, cny.format(overall ? member.total_cost_cny : member.cost_cny), 'number');
-    for (const key of ['benchmark_pct', 'normalized_share_pct']) {
+    for (const key of ['benchmark_pct', 'relative_share_pct']) {
       if (overall) {
         const shares = cell(row, null, 'number');
         for (const id of poolIds) {
           const share = member.by_pool[id];
-          if (share) shares.append(node('span', poolLabels[id] + ' ' + pct(share[key]), 'secondary'));
+          if (share) shares.append(node('span', poolLabels[id] + ' ' + memberPct(share, key, pools[id]), 'secondary'));
         }
       } else {
-        cell(row, pct(member[key]), 'number');
+        cell(row, memberPct(member, key, pool), 'number');
       }
     }
     cell(row, date(member.last_active_at), 'time', member.last_sync_at ? '同步 ' + date(member.last_sync_at) : '');
@@ -450,7 +458,7 @@ function historyEntry(cycle) {
       const detail = await read('/history/' + cycle.cycle_id);
       const cards = node('div', null, 'metrics');
       cards.append(...poolCards(detail));
-      content.replaceChildren(cards, memberTable(detail.members, false));
+      content.replaceChildren(cards, memberTable(detail.members, detail));
     } catch (error) {
       requested = false;
       content.replaceChildren(node('p', error.message, 'empty error'));

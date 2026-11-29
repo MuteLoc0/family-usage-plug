@@ -134,6 +134,7 @@ struct MemberPool {
     cost_cny: f64,
     benchmark_pct: f64,
     normalized_share_pct: Option<f64>,
+    relative_share_pct: f64,
 }
 
 pub fn family(db: &Connection, pricing: &PricingConfig, now: i64) -> Result<FamilySummary> {
@@ -191,6 +192,7 @@ pub fn family(db: &Connection, pricing: &PricingConfig, now: i64) -> Result<Fami
                     cost_cny: member.cost_cny,
                     benchmark_pct: member.benchmark_pct,
                     normalized_share_pct: member.normalized_share_pct,
+                    relative_share_pct: member.relative_share_pct,
                 },
             );
         }
