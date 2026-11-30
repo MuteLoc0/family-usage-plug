@@ -1,6 +1,5 @@
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../shared/config.mjs';
-import { readLocalObservation } from '../shared/ls_client.mjs';
 import { resolveDataDir, withStateLock } from '../shared/store.mjs';
 import { collectLocal, scheduleDetachedSync } from '../shared/sync_client.mjs';
 
@@ -17,17 +16,16 @@ export async function processHookEvent(payload, { env = process.env, now = Date.
   const config = loadConfig(dataDir);
   if (!config.enabled) return {};
   const startup = hook === 'SessionStart';
-  const observation = await readLocalObservation({ dataDir, env, nowMs, startup });
   try {
     await withStateLock(dataDir, () => {
       const current = loadConfig(dataDir);
       if (!current.enabled) return;
-      const convId = payload.conversationId || env.ANTIGRAVITY_CONVERSATION_ID;
+      const convId = payload.conversationId;
       const target = convId ? { convId, transcriptPath: payload.transcriptPath, modelHint: payload.modelName } : undefined;
-      if (target || observation) {
+      if (target) {
         collectLocal({
-          env, dataDir, config: current, nowMs, observation, target,
-          scan: Boolean(target), deadline: Date.now() + 500, byteLimit: 2 * 1024 * 1024,
+          env, dataDir, config: current, nowMs, target,
+          deadline: Date.now() + 500, byteLimit: 2 * 1024 * 1024,
         });
       }
     }, 125);

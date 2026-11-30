@@ -189,6 +189,15 @@ enum SyncReason {
     Cli,
 }
 
+pub fn is_email_member(id: &str) -> bool {
+    id.strip_prefix("usr_").is_some_and(|hash| {
+        hash.len() == 16
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
 #[derive(Deserialize)]
 struct Member {
     member_id: String,
@@ -202,6 +211,9 @@ struct Member {
 impl Member {
     fn store(&self, db: &Connection, now: i64) -> Result<()> {
         validate_id(&self.member_id, "member_id")?;
+        if self.identity_source != "account_email_hash" || !is_email_member(&self.member_id) {
+            return Err(Error::Invalid("sync requires an account email hash".into()));
+        }
         if let Some(device) = &self.device_id {
             validate_id(device, "device_id")?;
         }
@@ -216,10 +228,12 @@ impl Member {
             .flatten(),
         )?;
         db.execute(
-            "INSERT INTO members VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-             ON CONFLICT(member_id) DO UPDATE SET display_name = excluded.display_name,
+            "INSERT INTO members VALUES (?1, coalesce(nullif(?2, ''), ?1), ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(member_id) DO UPDATE SET
+                display_name = coalesce(nullif(?2, ''), members.display_name),
                 identity_source = excluded.identity_source, last_device_id = excluded.last_device_id,
-                last_client_kind = excluded.last_client_kind, tier_name = excluded.tier_name,
+                last_client_kind = excluded.last_client_kind,
+                tier_name = coalesce(nullif(excluded.tier_name, ''), members.tier_name),
                 last_sync_at_ms = excluded.last_sync_at_ms",
             params![
                 self.member_id, self.display_name, self.identity_source, self.device_id,

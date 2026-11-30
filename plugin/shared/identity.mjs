@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { readJson } from './store.mjs';
+import { readJson, writeJson } from './store.mjs';
 
 export function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -13,24 +13,31 @@ export function hashConversationId(convId) {
 export function safeLabel(value) {
   if (typeof value !== 'string') return '';
   const label = value.trim();
-  // Profile names can contain a mail address or path in place of a name.
   return label.length <= 160 && !/[@/\\\r\n\x00-\x1f\x7f]/.test(label) ? label : '';
 }
 
-export function readCachedIdentity(dataDir) {
-  return readJson(join(dataDir, 'identity_cache.json'));
+export function emailMemberId(value) {
+  const email = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return email.length <= 254 && /^[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+$/.test(email)
+    ? 'usr_' + sha256('agy-family:v1:' + email).slice(0, 16) : null;
 }
 
-export function identityFromUserStatus(raw, observedAt) {
-  const status = raw?.userStatus || raw?.response?.userStatus || raw;
-  const email = typeof status?.email === 'string' ? status.email.trim().toLowerCase() : '';
-  const name = safeLabel(status?.name);
+export function readAccounts(dataDir) {
+  return readJson(join(dataDir, 'accounts.json'), { binding: null, profiles: {}, conversations: {} });
+}
+
+export function writeAccounts(dataDir, accounts) {
+  writeJson(join(dataDir, 'accounts.json'), accounts);
+}
+
+// Retain the display label of the same account when upgrading an existing installation.
+export function accountProfile(dataDir, id, previous = {}, name, tier) {
+  const legacy = readJson(join(dataDir, 'identity_cache.json'));
+  const legacyName = legacy?.accountEmailId === id ? safeLabel(legacy.name) : '';
   return {
-    observedAt,
-    accountEmailId: email ? 'usr_' + sha256('agy-family:v1:' + email).slice(0, 16) : null,
-    accountNameId: name ? 'usr_' + sha256('agy-family:name:v1:' + name.toLowerCase()).slice(0, 16) : null,
-    name,
-    tierName: safeLabel(status?.userTier?.name) || safeLabel(status?.userTier?.description),
+    ...previous,
+    name: safeLabel(name) || previous.name || legacyName,
+    tierName: safeLabel(tier) || previous.tierName || '',
   };
 }
 
@@ -43,15 +50,13 @@ export function clientKind(env = process.env) {
   return /antigravity-cli(?:\/|$)/.test(env.ANTIGRAVITY_APP_DATA_DIR || '') ? 'cli' : 'ide';
 }
 
-export function resolveMember(cache, deviceId, kind) {
-  const emailId = cache?.accountEmailId;
-  const nameId = cache?.accountNameId;
+export function resolveMember(accountId, profile, deviceId, kind) {
   return {
-    member_id: emailId || nameId || deviceId,
-    display_name: safeLabel(cache?.name) || 'Member',
-    identity_source: emailId ? 'account_email_hash' : nameId ? 'account_name_hash' : 'device_id',
+    member_id: accountId,
+    display_name: profile.name || '',
+    identity_source: 'account_email_hash',
     device_id: deviceId,
     client_kind: kind,
-    tier_name: safeLabel(cache?.tierName),
+    tier_name: profile.tierName || '',
   };
 }

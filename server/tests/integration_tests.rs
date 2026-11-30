@@ -183,13 +183,17 @@ impl Drop for Server {
 }
 
 fn upload(member: &str, snapshots: Vec<Value>, events: Vec<Value>) -> Value {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    member.hash(&mut hash);
+    let member_id = format!("usr_{:016x}", hash.finish());
     json!({
         "client_utc": "2026-11-28T15:30:00.000Z",
         "client_version": "0.1.0",
         "sync_reason": "manual",
         "client_pricing_version": 1,
         "member": {
-            "member_id": format!("usr_{member}"),
+            "member_id": member_id,
             "display_name": member,
             "identity_source": "account_email_hash",
             "device_id": "dev_9f8e7d6c5b4a",
@@ -280,7 +284,7 @@ fn auth_health_dashboard_and_empty_summary() {
     assert_eq!(health_status, 200);
     let health: Value = serde_json::from_str(&health).unwrap();
     assert_eq!(health["service"], "agy-family-usage-server");
-    assert_eq!(health["version"], "0.1.0");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
     assert!(health["utc_now"].as_str().unwrap().ends_with('Z'));
     let (root_status, html) = server.request("GET", "/", None, None);
     assert_eq!(root_status, 200);
@@ -1112,4 +1116,92 @@ fn rollover_exports_recover_on_restart_after_filesystem_failure() {
     for name in ["archive_json_path", "archive_md_path"] {
         assert!(std::path::Path::new(detail[name].as_str().unwrap()).is_file());
     }
+}
+
+#[test]
+fn legacy_device_merge_is_guarded_and_idempotent() {
+    let mut server = Server::new();
+    let input = upload(
+        "Alice",
+        vec![gemini(BEFORE, RESET, 0.5, 2)],
+        vec![event(1, BEFORE, 10)],
+    );
+    let account = input["member"]["member_id"].as_str().unwrap().to_owned();
+    let account = account.as_str();
+    let device = "dev_legacy_merge";
+    server.json("POST", "/api/v1/sync", Some(input.clone()), 200);
+    let mut anonymous = input;
+    anonymous["member"]["member_id"] = json!(device);
+    anonymous["member"]["identity_source"] = json!("device_id");
+    server.json("POST", "/api/v1/sync", Some(anonymous), 400);
+    server.stop();
+
+    let db = server.db();
+    db.execute(
+        "INSERT INTO members SELECT ?1, 'Member', 'device_id', ?1, 'cli', tier_name,
+                first_seen_at_ms, last_sync_at_ms FROM members WHERE member_id = ?2",
+        [device, account],
+    )
+    .unwrap();
+    for step in [1, 2] {
+        db.execute(
+            "INSERT INTO usage_events SELECT ?1, conv_id_hash, ?3, cycle_id, pool_id,
+                    occurred_at_ms, model_name, pricing_profile_key, input_tokens,
+                    cache_read_tokens, output_tokens, client_cost_usd, updated_at_ms
+             FROM usage_events WHERE member_id = ?2 AND step_index = 1",
+            rusqlite::params![device, account, step],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO cycle_reset_reports SELECT cycle_id, ?1, last_reset_at_ms,
+                next_reset_at_ms, confidence, reported_at_ms FROM cycle_reset_reports WHERE member_id = ?2",
+        [device, account],
+    ).unwrap();
+
+    let merge = |expected: &str, apply: bool| {
+        let mut command = Command::new(BINARY);
+        command
+            .args(["merge-member", "--data-dir"])
+            .arg(&server.dir)
+            .args([
+                "--device-id",
+                device,
+                "--account-id",
+                account,
+                "--expect-events",
+                expected,
+            ]);
+        if apply {
+            command.arg("--apply");
+        }
+        command.output().unwrap()
+    };
+    assert!(!merge("1", true).status.success());
+    let dry_run = merge("2", false);
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    let plan: Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(plan["move_events"], 1);
+    assert_eq!(plan["duplicate_events"], 1);
+    let count = |table: &str, owner: &str| {
+        db.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE member_id = ?1"),
+            [owner],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count("usage_events", device), 2);
+    let applied = merge("2", true);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(count("usage_events", device), 0);
+    assert_eq!(count("usage_events", account), 2);
+    assert_eq!(count("cycle_reset_reports", account), 1);
+    assert_eq!(count("members", device), 0);
+    let repeated = merge("2", true);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&repeated.stdout).unwrap()["already_merged"],
+        true
+    );
 }

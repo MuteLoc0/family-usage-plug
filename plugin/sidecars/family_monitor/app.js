@@ -89,10 +89,11 @@ function renderStatus() {
   else if (!config.enabled) text = '同步已暂停';
   else if (refreshing || sync.inProgress) text = '正在同步';
   else if (sync.lastError) [text, kind] = ['上次同步失败', 'error'];
+  else if (!state.accountReady || state.waitingForAccount) text = '有用量待确认账号';
   else if (sync.lastSyncAt) [text, kind] = ['已同步', 'success'];
   status.textContent = text + lastSync;
   status.dataset.kind = kind;
-  status.title = sync.lastError || '';
+  status.title = sync.lastError || (state.waitingForAccount || !state.accountReady ? '请通过 CLI 状态栏或 bind-account 确认账号' : '');
   $('refresh').disabled = !configured || !config.enabled || refreshing;
   if (panel === 'settings') $('settings-form').elements.nickname.value = state.accountName;
 }

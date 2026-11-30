@@ -1,66 +1,18 @@
 import { DAY_MS } from './store.mjs';
 
-function weeklyBucket(bucket, poolHint, nowMs, modelHint = '') {
-  const id = String(bucket?.bucketId || '');
-  const label = String(bucket?.displayName || '');
-  const window = String(bucket?.window || '').toLowerCase();
-  const text = `${id} ${label}`;
-  if (/argon/i.test(id) || (/\bargon\b/i.test(poolHint) && !/gemini\s*models/i.test(poolHint))
-    || (!id && /\bargon\b/i.test(label))) return null;
-  const next = typeof bucket?.resetTime === 'string' ? Date.parse(bucket.resetTime) : NaN;
-  if (window === '5h' || /5\s*[- ]?\s*h(?:ours?)?\b|five\s*hour|5小时/i.test(text)) return null;
-  const identified = /week|7\s*[- ]?\s*d(?:ays?)?\b|周/i.test(text);
-  if (window !== 'weekly' && !identified && (window || next - nowMs <= 5.5 * 3_600_000 || !Number.isFinite(next))) {
-    return null;
-  }
-  const names = `${id} ${poolHint} ${label} ${modelHint}`;
-  let pool;
-  if (/^3p[-_]|claude|gpt|sonnet|opus|haiku|codex|anthropic|openai|(?:^|[-_ ])o[134](?:[-_ ]|$)/i.test(names)) {
-    pool = 'claude_gpt';
-  } else if (/gemini|neon|hydrogen|carbon|flash|ultra/i.test(names)) {
-    pool = 'gemini';
-  } else {
-    return null;
-  }
-  const fraction = bucket.remainingFraction;
-  const remaining = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : null;
-  if (remaining === null && !Number.isFinite(next)) return null;
-  const canonical = id === (pool === 'gemini' ? 'gemini-weekly' : '3p-weekly');
-  return { pool, remaining, next, priority: canonical ? 3 : window === 'weekly' || identified ? 2 : 1 };
-}
+const WEEKLY_BUCKETS = { 'gemini-weekly': 'gemini', '3p-weekly': 'claude_gpt' };
 
-function keepBest(buckets, bucket) {
-  if (bucket && (!buckets[bucket.pool] || buckets[bucket.pool].priority < bucket.priority)) {
-    buckets[bucket.pool] = bucket;
-  }
-}
-
-export function parseQuotaSummary(raw, nowMs = Date.now()) {
+export function parseStatusLineQuota(quota) {
   const buckets = {};
-  for (const group of raw?.response?.groups || raw?.groups || []) {
-    for (const bucket of group.buckets || []) {
-      keepBest(buckets, weeklyBucket(bucket, group.displayName || '', nowMs));
-    }
+  for (const [id, pool] of Object.entries(WEEKLY_BUCKETS)) {
+    const bucket = quota?.[id];
+    if (!bucket || bucket.disabled) continue;
+    const next = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : NaN;
+    const fraction = bucket.remaining_fraction;
+    const remaining = Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? fraction : null;
+    if (remaining !== null || Number.isFinite(next)) buckets[pool] = { remaining, next };
   }
   return buckets;
-}
-
-export function parseUserStatusQuota(raw, nowMs = Date.now()) {
-  const status = raw?.userStatus || raw?.response?.userStatus || raw;
-  const modelConfig = status?.cascadeModelConfigData;
-  const buckets = {};
-  const aliases = Object.create(null);
-  for (const [id, quota] of Object.entries(modelConfig?.quotaInfo || status?.quotaInfo || {})) {
-    keepBest(buckets, weeklyBucket({ bucketId: id, ...quota }, '', nowMs));
-  }
-  for (const model of modelConfig?.clientModelConfigs || []) {
-    if (model.disabled) continue;
-    const alias = model.modelOrAlias?.model;
-    const name = model.modelId || model.label;
-    if (typeof alias === 'string' && typeof name === 'string') aliases[alias] = name;
-    if (model.quotaInfo) keepBest(buckets, weeklyBucket(model.quotaInfo, '', nowMs, name || ''));
-  }
-  return { buckets, aliases };
 }
 
 export function updateWeeklySnapshots(previous = {}, buckets, nowMs) {

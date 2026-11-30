@@ -11,9 +11,10 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { processHookEvent } from '../hooks/tracker.mjs';
 import { loadConfig, normalizeServerUrl, saveConfig, testServerConnection } from '../shared/config.mjs';
-import { hashConversationId, identityFromUserStatus, resolveMember } from '../shared/identity.mjs';
+import { bindAccount, observeStatusLine } from '../shared/account_state.mjs';
+import { emailMemberId, hashConversationId, readAccounts, resolveMember } from '../shared/identity.mjs';
 import { DEFAULT_PRICING_CONFIG, computeTokenCost, loadPricingConfig, resolvePricingProfile } from '../shared/pricing.mjs';
-import { parseQuotaSummary, parseUserStatusQuota, updateWeeklySnapshots } from '../shared/quota_parser.mjs';
+import { parseStatusLineQuota, updateWeeklySnapshots } from '../shared/quota_parser.mjs';
 import { DAY_MS, acquireLock, readJson, readOutbox, readSyncState, resolveAppDataDirs, resolveDataDir, writeJson, writeSyncState } from '../shared/store.mjs';
 import { clientView, syncNow } from '../shared/sync_client.mjs';
 import { createFamilyService } from '../sidecars/family_monitor/service.mjs';
@@ -62,18 +63,16 @@ function step(index, timestamp, model = 'Gemini 4 Neon') {
 }
 
 function quotaResponse(now) {
-  return { response: { groups: [
-    { displayName: 'Gemini Models', buckets: [
-      { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.02, resetTime: iso(now + 5 * 60 * minute) },
-      { bucketId: 'gemini-weekly', remainingFraction: 0.4, resetTime: iso(now + 5 * DAY_MS) },
-    ] },
-    { displayName: 'Claude & GPT', buckets: [
-      { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.8, resetTime: iso(now + 4 * DAY_MS) },
-    ] },
-    { displayName: 'Gemini Argon', buckets: [
-      { bucketId: 'gemini-argon-wtu-weekly', window: 'weekly', remainingFraction: 0.99, resetTime: iso(now + 6 * DAY_MS) },
-    ] },
-  ] } };
+  return {
+    'gemini-5h': { remaining_fraction: 0.02, reset_time: iso(now + 5 * 60 * minute) },
+    'gemini-weekly': { remaining_fraction: 0.4, reset_time: iso(now + 5 * DAY_MS) },
+    '3p-weekly': { remaining_fraction: 0.8, reset_time: iso(now + 4 * DAY_MS) },
+    'gemini-argon-wtu-weekly': { remaining_fraction: 0.99, reset_time: iso(now + 6 * DAY_MS) },
+  };
+}
+
+function statusLine(now, extra = {}) {
+  return { email: account.email, plan_tier: account.userTier.name, quota: quotaResponse(now), ...extra };
 }
 
 function summary(now, overrides = {}) {
@@ -174,7 +173,7 @@ test('tests public health and Bearer authentication independently', async (t) =>
 
 test('parses weekly pools only and computes independent UTC reset anchors', () => {
   const now = Date.UTC(2026, 10, 28, 13);
-  const parsed = parseQuotaSummary(quotaResponse(now), now);
+  const parsed = parseStatusLineQuota(quotaResponse(now));
   assert.deepEqual(Object.keys(parsed), ['gemini', 'claude_gpt']);
   const snap = updateWeeklySnapshots({}, parsed, now);
   assert.deepEqual(snap.gemini, {
@@ -184,26 +183,13 @@ test('parses weekly pools only and computes independent UTC reset anchors', () =
   });
   assert.equal(snap.claude_gpt.last_reset_at, iso(now - 3 * DAY_MS));
 
-  const status = parseUserStatusQuota({ userStatus: { cascadeModelConfigData: {
-    quotaInfo: {
-      'gemini-argon-wtu-weekly': { remainingFraction: 0.98, window: 'weekly' },
-      'gemini-5h': { remainingFraction: 0.1, resetTime: iso(now + 6 * DAY_MS) },
-      'gemini-weekly': { remainingFraction: 0.6 },
-    },
-    clientModelConfigs: [{
-      modelOrAlias: { model: 'MODEL_PLACEHOLDER_42' }, modelId: 'Claude Sonnet',
-      quotaInfo: { window: 'weekly', remainingFraction: 0.7 },
-    }],
-  } } }, now);
-  assert.deepEqual(Object.keys(status.buckets), ['gemini', 'claude_gpt']);
-  assert.equal(status.buckets.gemini.remaining, 0.6);
-  assert.equal(status.buckets.claude_gpt.remaining, 0.7);
-  assert.equal(status.aliases.MODEL_PLACEHOLDER_42, 'Claude Sonnet');
+  const disabled = parseStatusLineQuota({ '3p-weekly': { disabled: true, remaining_fraction: 0.4 } });
+  assert.deepEqual(disabled, {});
 });
 
 test('anchors a mid-week +3 day transition, excludes the exact 30-minute boundary, and detects fraction jumps', () => {
   const now = Date.UTC(2026, 10, 28, 13);
-  const first = updateWeeklySnapshots({}, parseQuotaSummary(quotaResponse(now), now), now);
+  const first = updateWeeklySnapshots({}, parseStatusLineQuota(quotaResponse(now)), now);
   const updated = updateWeeklySnapshots(first, {
     gemini: { remaining: 0.3, next: Date.parse(first.gemini.next_reset_at) + 3 * DAY_MS },
     claude_gpt: { remaining: 0.7, next: Date.parse(first.claude_gpt.next_reset_at) + 30 * minute },
@@ -225,29 +211,24 @@ test('anchors a mid-week +3 day transition, excludes the exact 30-minute boundar
   assert.equal(later.gemini.reset_confidence, 3);
 });
 
-test('uses hashed account identities and the sanitized Antigravity account name', () => {
+test('normalizes email across devices and preserves the existing identity when status is empty', async (t) => {
+  const { dataDir } = workspace(t);
   const hash = (text, length) => createHash('sha256').update(text).digest('hex').slice(0, length);
-  const cache = identityFromUserStatus({ userStatus: account }, Date.now());
-  const member = resolveMember(cache, 'dev_abc', 'ide');
+  const id = emailMemberId(account.email);
+  assert.equal(id, 'usr_' + hash('agy-family:v1:alice.test@example.org', 16));
+  assert.equal(emailMemberId('alice.test@example.org'), id);
+  assert.equal(emailMemberId(account.name), null);
+  await bindAccount(dataDir, account.email, account.name);
+  await observeStatusLine(dataDir, statusLine(Date.now(), { conversation_id: 'some-conversation' }));
+  await observeStatusLine(dataDir, { name: 'Other' });
+  const accounts = readAccounts(dataDir);
+  const member = resolveMember(id, accounts.profiles[id], 'dev_abc', 'ide');
   assert.deepEqual(member, {
-    member_id: 'usr_' + hash('agy-family:v1:alice.test@example.org', 16),
-    display_name: 'Alice 张', identity_source: 'account_email_hash', device_id: 'dev_abc',
+    member_id: id, display_name: 'Alice 张', identity_source: 'account_email_hash', device_id: 'dev_abc',
     client_kind: 'ide', tier_name: 'Google AI Pro',
   });
-  const named = identityFromUserStatus({ userStatus: { name: account.name } }, Date.now());
-  const nameMember = resolveMember(named, 'dev_abc', 'cli');
-  assert.equal(nameMember.member_id, 'usr_' + hash('agy-family:name:v1:alice 张', 16));
-  assert.equal(nameMember.identity_source, 'account_name_hash');
-  assert.equal(nameMember.display_name, account.name);
-  const anonymous = resolveMember(null, 'dev_abc', 'cli');
-  assert.equal(anonymous.member_id, 'dev_abc');
-  assert.equal(anonymous.identity_source, 'device_id');
-  assert.equal(anonymous.display_name, 'Member');
-  assert.equal(hashConversationId('some-conversation'), 'c_' + hash('agy-family:conv:v1:some-conversation', 20));
-  assert.ok(!/example\.org/i.test(JSON.stringify([cache, member])));
-  const badName = identityFromUserStatus({ userStatus: { ...account, name: account.email } }, Date.now());
-  assert.equal(badName.name, '');
-  assert.equal(resolveMember(badName, 'dev_abc', 'cli').display_name, 'Member');
+  assert.equal(accounts.conversations[hashConversationId('some-conversation')], id);
+  assert.ok(!/example\.org/i.test(JSON.stringify(accounts)));
 });
 
 test('ignores and clears legacy identity settings on load and save', async (t) => {
@@ -321,15 +302,11 @@ test('round-trips sanitized usage, deduplicates roots, widens the scan window, a
     }
     return json({}, 404);
   });
-  const rpcCalls = [];
-  env.ANTIGRAVITY_LS_ADDRESS = await jsonServer(t, (req, _, json) => {
-    rpcCalls.push(req.url.split('/').at(-1));
-    if (req.url.endsWith('/GetUserStatus')) {
-      return json({ userStatus: { ...account, cascadeModelConfigData: {
-        clientModelConfigs: [{ modelOrAlias: { model: 'MODEL_PLACEHOLDER_42' }, modelId: 'gemini-4-neon-high' }],
-      } } });
-    }
-    return json(quotaResponse(now));
+  await bindAccount(dataDir, account.email, account.name);
+  await observeStatusLine(dataDir, statusLine(now), now);
+  writeJson(join(dataDir, 'weekly_quota.json'), {
+    aliases: { MODEL_PLACEHOLDER_42: 'gemini-4-neon-high' },
+    snapshots: readAccounts(dataDir).profiles[emailMemberId(account.email)].snapshots,
   });
   writeJson(join(dataDir, 'config.json'), { serverUrl: server, groupToken: token, identityMode: 'device', nickname: 'Old Nickname' });
   const conv = 'private-conversation-id';
@@ -345,7 +322,6 @@ test('round-trips sanitized usage, deduplicates roots, widens the scan window, a
   assert.ok(failed.sync.lastErrorAt.endsWith('Z'));
   const outbox = readFileSync(join(dataDir, 'outbox.jsonl'), 'utf8');
   assert.equal(readOutbox(dataDir).size, 1);
-  assert.deepEqual(rpcCalls.sort(), ['GetUserStatus', 'RetrieveUserQuotaSummary']);
   assert.equal((await syncNow({ reason: 'interval', env, now: () => now + 1000 })).status, 'cooldown');
   assert.equal(readFileSync(join(dataDir, 'outbox.jsonl'), 'utf8'), outbox);
 
@@ -372,7 +348,7 @@ test('round-trips sanitized usage, deduplicates roots, widens the scan window, a
     'private assistant output', 'private deliberation', '/private/workspace']) {
     assert.ok(!wire.includes(privateValue), privateValue);
   }
-  assert.ok(!readFileSync(join(dataDir, 'identity_cache.json'), 'utf8').includes(account.email.trim()));
+  assert.ok(!readFileSync(join(dataDir, 'accounts.json'), 'utf8').includes(account.email.trim()));
   assert.equal(readOutbox(dataDir).size, 0);
   assert.equal(loadPricingConfig(dataDir).version, 11);
   assert.equal(readSyncState(dataDir).cycles.gemini.last_reset_at, iso(now - 4 * DAY_MS));
@@ -390,6 +366,8 @@ test('round-trips sanitized usage, deduplicates roots, widens the scan window, a
 test('a blocked sync fails fast and leaves any update queued during the upload', async (t) => {
   const { dataDir, env, ide } = workspace(t);
   const now = Date.now();
+  await bindAccount(dataDir, account.email, account.name);
+  await observeStatusLine(dataDir, statusLine(now), now);
   const syncs = [];
   let unblock;
   const gate = new Promise((resolve) => { unblock = resolve; });
@@ -424,6 +402,7 @@ test('hooks debounce a detached SessionStart sync and throttle PostInvocation an
   const { dataDir, env, ide, cli } = workspace(t);
   const seen = [];
   const now = Date.now();
+  await observeStatusLine(dataDir, statusLine(now), now);
   let releaseSlow;
   const slow = new Promise((resolve) => { releaseSlow = resolve; });
   const address = await jsonServer(t, async (req, data, json) => {
@@ -470,26 +449,35 @@ test('hooks debounce a detached SessionStart sync and throttle PostInvocation an
     join(ide, 'agy_family_usage'));
 });
 
-test('non-startup hooks reuse fresh local quota and bound stalled LS calls', async (t) => {
-  const { dataDir, env } = workspace(t);
+test('keeps unresolved events local, then uploads by conversation owner after an account change', async (t) => {
+  const { dataDir, env, ide, cli } = workspace(t);
   const now = Date.now();
-  let calls = 0;
-  let stalled = false;
-  env.ANTIGRAVITY_LS_ADDRESS = await jsonServer(t, (req, _, json) => {
-    calls++;
-    if (stalled) return;
-    return json(req.url.endsWith('/GetUserStatus') ? { userStatus: account } : quotaResponse(now));
+  const sent = [];
+  const server = await jsonServer(t, (req, body, json) => {
+    if (req.url === '/api/v1/sync') sent.push(body);
+    else assert.equal(req.url, '/api/v1/summary');
+    json({ pricing_config: DEFAULT_PRICING_CONFIG, summary: summary(now) });
   });
-  await processHookEvent({}, { env, eventName: 'SessionStart', now: () => now });
-  assert.equal(calls, 2);
-  assert.equal(readJson(join(dataDir, 'weekly_quota.json')).snapshots.gemini.remaining_fraction, 0.4);
-  await processHookEvent({}, { env, eventName: 'PreInvocation', now: () => now + 10_000 });
-  assert.equal(calls, 2);
-  stalled = true;
-  const start = performance.now();
-  await processHookEvent({}, { env, eventName: 'Stop', now: () => now + 31_000 });
-  assert.equal(calls, 4);
-  assert.ok(performance.now() - start < 1300, 'local RPC must leave time within the 3 second hook budget');
+  await saveConfig(dataDir, { serverUrl: server, groupToken: token });
+  const first = writeTranscript(cli, 'first-account', [step(1, now)], { noNewline: true });
+  assert.equal((await syncNow({ env, force: true })).waitingForAccount, true);
+  assert.equal(sent.length, 0);
+  const capture = launch('./bin/run_statusline.sh', [], env, JSON.stringify(
+    statusLine(now, { conversation_id: 'first-account' }),
+  ));
+  assert.deepEqual(await capture.result, { code: 0, stdout: '', stderr: '' });
+  await bindAccount(dataDir, 'second@example.org', 'Second');
+  writeTranscript(ide, 'second-account', [step(1, now)]);
+  // A rescan may happen when source content or pricing changes.
+  appendFileSync(first, '\n' + JSON.stringify(step(2, now)));
+  assert.equal((await syncNow({ env, force: true })).waitingForAccount, false);
+  assert.equal(readOutbox(dataDir).size, 0);
+  const firstEvents = sent.find(body => body.member.member_id === emailMemberId(account.email)).events;
+  const secondEvents = sent.find(body => body.member.member_id === emailMemberId('second@example.org')).events;
+  assert.deepEqual(firstEvents.map(e => e.step_index), [1, 2]);
+  assert.equal(secondEvents[0].conv_id_hash, hashConversationId('second-account'));
+  assert.equal(secondEvents.length, 1);
+  assert.ok(!JSON.stringify(sent).includes('example.org'));
 });
 
 test('sync lock recovers from a stale PID', (t) => {
@@ -505,6 +493,7 @@ test('sync lock recovers from a stale PID', (t) => {
 test('stdio MCP supports initialize, tools/list, and all four tools', async (t) => {
   const { dataDir, env } = workspace(t);
   const now = Date.now();
+  await observeStatusLine(dataDir, statusLine(now), now);
   const calls = [];
   const server = await jsonServer(t, (req, data, json) => {
     calls.push([req.url, data]);
@@ -567,7 +556,9 @@ test('direct CLI config, status, pricing, and forced sync share the same local s
     return json({ cycles: [] });
   });
   const cli = async (...args) => (await launch(process.execPath, ['bin/family_usage_cli.mjs', ...args], env, '').result);
-  writeJson(join(dataDir, 'identity_cache.json'), identityFromUserStatus(account, now));
+  const bound = await launch(process.execPath, ['bin/family_usage_cli.mjs', 'bind-account', '--name', account.name], env, account.email).result;
+  assert.equal(bound.code, 0);
+  await observeStatusLine(dataDir, statusLine(now), now);
   const saved = await cli('config', '--server', server, '--token', token, '--nickname', 'Old Nickname',
     '--identity-mode', 'device', '--interval', '30');
   assert.equal(saved.code, 0);
@@ -620,9 +611,8 @@ test('Sidecar handles masked configuration, manual refresh, history, and read-on
   assert.equal(local.config.nickname, '');
   assert.equal(local.config.identityMode, 'account');
   assert.ok(!JSON.stringify(local).includes(token));
-  env.ANTIGRAVITY_LS_ADDRESS = await jsonServer(t, (req, _, json) => {
-    json(req.url.endsWith('/GetUserStatus') ? { userStatus: account } : quotaResponse(now));
-  });
+  await bindAccount(dataDir, account.email, account.name);
+  await observeStatusLine(dataDir, statusLine(now), now);
   assert.equal((await sidecar.test({ serverUrl: server + '/' })).authenticated, true);
   assert.equal((await sidecar.start()).status, 'synced');
   assert.equal(sidecar.state().accountName, account.name);

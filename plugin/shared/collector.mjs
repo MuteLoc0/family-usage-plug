@@ -191,8 +191,10 @@ export function collectToOutbox({
       pricing, floors, scope, deadline, byteLimit, aliases: quota.aliases || {}, modelHint: target?.modelHint,
     }, (event) => {
       const key = eventKey(event);
-      if (JSON.stringify(outbox.get(key)) !== JSON.stringify(event)) {
-        outbox.set(key, event);
+      const previous = outbox.get(key);
+      const queued = previous?.memberId ? { ...event, memberId: previous.memberId } : event;
+      if (JSON.stringify(previous) !== JSON.stringify(queued)) {
+        outbox.set(key, queued);
         dirtyQueue = true;
       }
     });

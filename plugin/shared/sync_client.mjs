@@ -4,15 +4,14 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectToOutbox, priceEvent } from './collector.mjs';
 import { isConfigured, loadConfig, requestServer } from './config.mjs';
-import { clientKind, newDeviceId, readCachedIdentity, resolveMember, safeLabel, sha256 } from './identity.mjs';
-import { commitLocalObservation, readLocalObservation } from './ls_client.mjs';
+import { clientKind, newDeviceId, readAccounts, resolveMember, sha256, writeAccounts } from './identity.mjs';
 import { DEFAULT_PRICING_CONFIG, loadPricingConfig, savePricingConfig } from './pricing.mjs';
 import {
   acquireLock, POOLS, readJson, readOutbox, readSyncState, resolveAppDataDirs, resolveDataDir,
   withStateLock, writeJson, writeOutbox, writeSyncState,
 } from './store.mjs';
 
-export const CLIENT_VERSION = '0.1.0';
+export const CLIENT_VERSION = '0.1.1';
 const WORKER = fileURLToPath(new URL('../bin/sync_worker.mjs', import.meta.url));
 const STARTUP_DEBOUNCE_MS = 15_000;
 
@@ -37,9 +36,14 @@ export function clientView(dataDir) {
   const state = readSyncState(dataDir);
   const scope = scopeOf(config);
   const { groupToken, ...masked } = config;
+  const accounts = readAccounts(dataDir);
+  const profile = accounts.profiles[accounts.binding]
+    || (Object.keys(accounts.profiles).length === 1 ? Object.values(accounts.profiles)[0] : null);
   return {
     config: { ...masked, hasGroupToken: Boolean(groupToken) },
-    accountName: safeLabel(readCachedIdentity(dataDir)?.name),
+    accountName: profile?.name || '',
+    accountReady: Boolean(profile),
+    waitingForAccount: [...readOutbox(dataDir).values()].some(event => !event.memberId),
     configured: isConfigured(config),
     summary: scope && state.cacheScope === scope ? readJson(join(dataDir, 'cached_summary.json')) : null,
     pricing_config: scope && state.cacheScope === scope ? loadPricingConfig(dataDir) : DEFAULT_PRICING_CONFIG,
@@ -52,21 +56,35 @@ export function clientView(dataDir) {
   };
 }
 
-export function collectLocal({ dataDir, env, config, nowMs, observation, target, deadline, byteLimit, scan = true }) {
-  const quota = commitLocalObservation(dataDir, observation);
+export function collectLocal({ dataDir, env, config, nowMs, target, deadline, byteLimit }) {
   const scope = scopeOf(config);
   const state = readSyncState(dataDir);
   const current = scope && state.cacheScope === scope;
   const pricing = current ? loadPricingConfig(dataDir) : DEFAULT_PRICING_CONFIG;
-  return {
-    quota,
-    pricing,
-    outbox: scan ? collectToOutbox({
-      dataDir, roots: resolveAppDataDirs(env), quota, pricing, target, deadline, byteLimit, nowMs,
-      authoritative: current ? state.cycles : undefined,
-      scope,
-    }) : null,
-  };
+  const accounts = readAccounts(dataDir);
+  const quota = readJson(join(dataDir, 'weekly_quota.json'), { aliases: {} });
+  const outbox = collectToOutbox({
+    dataDir, roots: resolveAppDataDirs(env), quota, pricing, target, deadline, byteLimit, nowMs,
+    authoritative: current ? state.cycles : undefined, scope,
+  });
+  let queueChanged = false;
+  let accountsChanged = false;
+  for (const [key, event] of outbox) {
+    const conversation = event.conv_id_hash;
+    const owner = Object.hasOwn(accounts.conversations, conversation)
+      ? accounts.conversations[conversation] : event.memberId || accounts.binding;
+    if (owner && !Object.hasOwn(accounts.conversations, conversation)) {
+      accounts.conversations[conversation] = owner;
+      accountsChanged = true;
+    }
+    if (!event.memberId && owner) {
+      outbox.set(key, { ...event, memberId: owner });
+      queueChanged = true;
+    }
+  }
+  if (accountsChanged) writeAccounts(dataDir, accounts);
+  if (queueChanged) writeOutbox(dataDir, outbox);
+  return { pricing, outbox, accounts };
 }
 
 export async function scheduleDetachedSync({
@@ -172,47 +190,58 @@ export async function syncNow({
     if (started.status) return { ok: false, status: started.status, ...clientView(dataDir) };
 
     const { config, scope } = started;
-    const observation = await readLocalObservation({ env, dataDir, nowMs });
     const pending = await withStateLock(dataDir, () => {
       const current = loadConfig(dataDir);
       if (!current.enabled || scopeOf(current) !== scope) return null;
-      const { quota, pricing, outbox } = collectLocal({ dataDir, env, config: current, nowMs, observation });
-      const member = resolveMember(readCachedIdentity(dataDir), ensureDeviceId(dataDir), clientKind(env));
-      const sent = new Map();
-      const events = [];
+      const { pricing, outbox, accounts } = collectLocal({ dataDir, env, config: current, nowMs });
+      const groups = new Map();
       for (const [key, event] of outbox) {
+        if (!accounts.profiles[event.memberId]) continue;
         const priced = priceEvent(event, pricing);
         if (!priced) continue;
-        sent.set(key, event);
-        events.push(priced);
+        if (!groups.has(event.memberId)) groups.set(event.memberId, new Map());
+        groups.get(event.memberId).set(key, { event, priced });
       }
-      return { sent, body: {
-        client_utc: new Date(nowMs).toISOString(),
-        client_version: CLIENT_VERSION,
-        sync_reason: reason,
-        client_pricing_version: pricing.version,
-        member,
-        quota_snapshots: Object.keys(POOLS).map((pool) => quota.snapshots[pool]).filter(Boolean),
-        events,
-      } };
+      const batches = [];
+      for (const [id, profile] of Object.entries(accounts.profiles)) {
+        const sent = groups.get(id) || new Map();
+        const quotaSnapshots = Object.values(profile.snapshots || {}).filter(snapshot =>
+          !snapshot.next_reset_at || Date.parse(snapshot.next_reset_at) > nowMs);
+        if (!sent.size && !quotaSnapshots.length) continue;
+        batches.push({ sent, body: {
+          client_utc: new Date(nowMs).toISOString(), client_version: CLIENT_VERSION,
+          sync_reason: reason, client_pricing_version: pricing.version,
+          member: resolveMember(id, profile, ensureDeviceId(dataDir), clientKind(env)),
+          quota_snapshots: quotaSnapshots,
+          events: [...sent.values()].map(({ priced }) => priced),
+        } });
+      }
+      return batches;
     });
     if (!pending) return { ok: false, status: 'superseded', ...clientView(dataDir) };
 
-    const response = await requestServer(config, '/api/v1/sync', { method: 'POST', body: pending.body });
-    const accepted = await withStateLock(dataDir, () => {
-      if (scopeOf(loadConfig(dataDir)) !== scope) return false;
-      const state = readSyncState(dataDir);
-      adoptServerResult(dataDir, state, scope, response, new Date(now()).toISOString());
-      if (pending.sent.size) {
-        const outbox = readOutbox(dataDir);
-        for (const [key, event] of pending.sent) {
-          if (JSON.stringify(outbox.get(key)) === JSON.stringify(event)) outbox.delete(key);
+    let response;
+    for (const batch of pending.length ? pending : [{ sent: new Map(), body: undefined }]) {
+      response = batch.body
+        ? await requestServer(config, '/api/v1/sync', { method: 'POST', body: batch.body })
+        : await requestServer(config, '/api/v1/summary');
+      const accepted = await withStateLock(dataDir, () => {
+        if (scopeOf(loadConfig(dataDir)) !== scope) return false;
+        const state = readSyncState(dataDir);
+        adoptServerResult(dataDir, state, scope, response, new Date(now()).toISOString());
+        if (batch.sent.size) {
+          const outbox = readOutbox(dataDir);
+          for (const [key, { event, priced }] of batch.sent) {
+            if (response.summary.pools[priced.pool_id]?.cycle_id != null
+              && JSON.stringify(outbox.get(key)) === JSON.stringify(event)) outbox.delete(key);
+          }
+          writeOutbox(dataDir, outbox);
         }
-        writeOutbox(dataDir, outbox);
-      }
-      return true;
-    });
-    return { ok: accepted, status: accepted ? 'synced' : 'superseded', ingest: response.ingest, ...clientView(dataDir) };
+        return true;
+      });
+      if (!accepted) return { ok: false, status: 'superseded', ...clientView(dataDir) };
+    }
+    return { ok: true, status: 'synced', ingest: response.ingest, ...clientView(dataDir) };
   } catch (err) {
     if (attempt) await recordFailure(dataDir, attempt, err.message);
     return { ok: false, status: 'error', error: err.message, ...clientView(dataDir) };

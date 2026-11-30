@@ -11,9 +11,9 @@ This document is the single source of truth shared between the **Rust Server (`s
 3. **Dual Pool Separation**:
    - `gemini` — `"Gemini Models"` (`gemini-weekly`)
    - `claude_gpt` — `"Claude & GPT"` (`3p-weekly`)
-   - Verified against Antigravity LS RPC (`RetrieveUserQuotaSummary`): each pool can have a distinct `resetTime` (rolling 7-day window per pool). Therefore, weekly cycles, official remaining fractions, weekly USD benchmarks, consensus reset times, and archives are maintained **per pool**, plus a combined family overview across active pools.
+   - The CLI status line reports a distinct `reset_time` for each pool (rolling 7-day window per pool). Therefore, weekly cycles, official remaining fractions, weekly USD benchmarks, consensus reset times, and archives are maintained **per pool**, plus a combined family overview across active pools.
 4. **Strict UTC Everywhere Internally**: All timestamps in client collection, JSON payloads, SQLite storage, and cycle boundary checks MUST be UTC (RFC3339 `...Z` in JSON, `i64` UTC epoch milliseconds in SQLite). Local timezone formatting happens strictly in UI and CLI display layers.
-5. **Privacy Hard Constraint**: Never upload conversation text, prompts, assistant outputs, local file paths, workspace paths, or raw email addresses. Only member identity (`member_id`, sanitized Antigravity `userStatus.name` as `display_name`), hashed conversation IDs (`conv_id_hash`), model names, token counts, API-equivalent costs, and quota metadata are transmitted.
+5. **Privacy Hard Constraint**: Never upload conversation text, prompts, assistant outputs, local file paths, workspace paths, or raw email addresses. Only member identity (`member_id`, an optional sanitized display name), hashed conversation IDs (`conv_id_hash`), model names, token counts, API-equivalent costs, and quota metadata are transmitted.
 6. **Model API Pricing Synchronization & Server-Local Config APIs**:
    - Server holds the authoritative **Model API Pricing Table** (`models[]`, `usd_to_cny`) and **Weekly Quota USD Benchmarks** (`weekly_quota_usd: { gemini, claude_gpt }`, default `120.0` each for Google AI Pro).
    - Server exposes dedicated write endpoints (`PUT /api/v1/config/pricing`, `PUT /api/v1/config/quota-budget`, and unified `PUT /api/v1/config`) restricted to **direct server-local loopback requests** (`127.0.0.1` / `::1`, rejecting non-loopback peers and requests carrying reverse-proxy forwarding headers with `403 Forbidden`). Client plugins (Sidecar / CLI / MCP) display pricing and benchmarks strictly read-only.
@@ -301,6 +301,7 @@ Field rules:
 - `reset_confidence`: `3` (`transition_anchor`), `2` (`next_reset_minus_7d`), `1` (`provisional`), `0` (`unknown`).
 - `remaining_fraction`: optional float `0.0..=1.0`.
 - `next_reset_at`, `last_reset_at`: optional RFC3339 UTC strings.
+- The server accepts `account_email_hash` identities for sync writes. The local `merge-member` command migrates an explicitly confirmed legacy device member in one transaction.
 - `events`: array (may be empty `[]` for pure pull/heartbeat sync). Idempotency key: `(member.member_id, event.conv_id_hash, event.step_index)`.
 
 #### Response Body (`200 OK`)
@@ -566,15 +567,16 @@ Environment variables & CLI flags (CLI overrides env):
 3. **Config (`config.json`)**:
    - `serverUrl`: accepts domain (`quota.example.com`, `https://quota.example.com`) OR `ip:port` (`192.168.1.10:8787`, `http://192.168.1.10:8787`, `[::1]:8787`). Domain without scheme -> `https://`; IP/localhost without scheme -> `http://`. Strips trailing slash.
    - `groupToken`: Bearer token string.
-   - `identityMode` is fixed to `"account"`. Identity resolution uses the salted email hash first, then the salted account-name hash, then the local device UUID if both are unavailable.
-   - `nickname` is stored empty. The display name comes from the sanitized `GetUserStatus` account name, with `Member` as the fallback. Legacy mode and nickname overrides are ignored when read and cleared on save.
+   - The normalized email hash identifies an account across surfaces and devices. The optional display name is stored separately. A device ID is used as source metadata.
+   - `accounts.json` stores hashed conversation ownership, explicitly bound account identity and per-account quota snapshots. The CLI status line supplies signed-in email and quota observations. Missing account information leaves previous ownership intact.
+   - The outbox retains events with unresolved ownership. Each uploaded batch contains events and quota snapshots for one account. Explicit binding claims the unowned local entries; an already owned event retains its original account.
    - `syncIntervalSec`: default `300` (5 minutes; min `30`).
 4. **Hook Non-Blocking Contract (`hooks/tracker.mjs`, 3s timeout)**:
-   - Reads stdin payload, performs fast local transcript parse & local quota/identity fetch (budget <= 1000ms), appends sanitized delta events into `outbox.jsonl` (deduped locally by `(conv_id_hash, step_index)`), NEVER performs remote HTTP inside the hook!
+   - Reads stdin payload, performs a bounded local transcript scan, appends sanitized delta events into `outbox.jsonl` (deduped locally by `(conv_id_hash, step_index)`), NEVER performs remote HTTP inside the hook!
    - Spawns `bin/sync_worker.mjs` with `{ detached: true, stdio: 'ignore' }` + `.unref()` ONLY when:
      - `serverUrl` and `groupToken` are configured, AND
      - (`eventName === 'SessionStart'` and `now - lastSyncAt >= 15_000`) OR (`now - lastSyncAt >= syncIntervalSec * 1000`).
-   - `sync_worker.mjs` acquires `sync.lock` (non-blocking fail-fast if another sync is running), performs `POST /api/v1/sync`, adopts server `pricing_config` & authoritative `last_reset_at`, caches latest `summary` into `cached_summary.json`, clears acked outbox items, and exits cleanly.
+   - `sync_worker.mjs` acquires `sync.lock` (non-blocking fail-fast if another sync is running), performs `POST /api/v1/sync` for owned events and fresh quota snapshots, or reads `GET /api/v1/summary`, adopts server `pricing_config` & authoritative `last_reset_at`, caches latest `summary` into `cached_summary.json`, clears acked outbox items, and exits cleanly.
    - On network failure: retains `outbox.jsonl` for next retry, records last error in `sync_state.json`, never crashes or blocks.
 5. **Sidecar (`sidecars/family_monitor/`)**:
    - On startup: immediately calls `syncNow({ reason: 'startup' })` if configured; starts timer every `syncIntervalSec * 1000` (default 5 min, dynamically re-armed when user changes interval).
@@ -589,4 +591,4 @@ Environment variables & CLI flags (CLI overrides env):
      - `family_usage_refresh` (triggers immediate manual sync)
      - `family_usage_history`
      - `family_usage_pricing`
-   - `bin/family_usage_cli.mjs` provides direct terminal commands (`status`, `sync`, `history`, `pricing`, `config`) with clean aligned tables.
+   - `bin/family_usage_cli.mjs` provides direct terminal commands (`bind-account`, `status`, `sync`, `history`, `pricing`, `config`) with clean aligned tables.

@@ -3,6 +3,7 @@ mod archive;
 mod config;
 mod cycle;
 mod db;
+mod merge;
 mod pricing;
 mod summary;
 
@@ -16,6 +17,9 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
+    if std::env::args().nth(1).as_deref() == Some("merge-member") {
+        return merge::run();
+    }
     let Some(config) = config::RuntimeConfig::load()? else {
         return Ok(());
     };

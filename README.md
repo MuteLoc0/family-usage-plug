@@ -7,11 +7,11 @@
 ## 核心特性
 
 - **周额度唯一基准（双池独立）**：区分 `Gemini Models`（`gemini-weekly`）与 `Claude & GPT`（`3p-weekly`）两个独立周额度池，彻底忽略 5h 窗口与历史 `argon` 桶。
-- **UTC 全链路与重置共识**：以 Antigravity 官方 `resetTime`（UTC）作为滚动主锚点；首次周期按前一整周推算，连续跨周自动首尾相接，并支持 **Google 周中临时提前重置**的自动截断与新周期切分；同周期内按 ±10 分钟容差自动对多成员上报时间做置信度共识。
+- **UTC 全链路与重置共识**：以 Antigravity CLI 状态栏提供的 `reset_time`（UTC）作为滚动主锚点；首次周期按前一整周推算，连续跨周自动首尾相接，并支持 **Google 周中临时提前重置**的自动截断与新周期切分；同周期内按 ±10 分钟容差自动对多成员上报时间做置信度共识。
 - **模型 API 价值同步与服务端本机配置接口**：服务端维护权威**模型 API 单价表**（`USD / 1M Tokens`、USD→CNY 汇率）与**各池周满额基准**（如 Google AI Pro 默认 `$120`），提供仅限服务端本机环回地址调用的写入 API（`PUT /api/v1/config/pricing`、`PUT /api/v1/config/quota-budget`、`PUT /api/v1/config`；远程客户端请求返回 `403 Forbidden`），并在每次同步时下发给客户端做只读展示与统一口径计算。
 - **成员归因与未归因损耗**：统计每位成员自上次周重置以来的 API 等价价值（USD / CNY）、基于周基准的反推百分比（允许超过 100%）、成员在各池已追踪总用量中的占比（**已追踪占比**，所有已追踪成员总和为 `100%`），以及未装插件设备产生的未归因损耗。
 - **非阻塞采集与克制通信**：Lifecycle Hooks（3s 超时）仅做本地毫秒级增量扫描与出队写入，不阻塞主对话；默认每 **5 分钟（300s，可配置）** 自动同步一次，启动时自动同步一次，UI / CLI / MCP 均支持无视冷却的**手动立即刷新**。
-- **脱敏隐私边界**：绝不上传对话正文、Prompt、模型回复、本地文件路径或原始邮箱；仅上传成员展示名（Antigravity `GetUserStatus` 返回的账户名）、加盐哈希 `member_id` / `conv_id_hash`、模型名、Token 数值与额度快照。
+- **脱敏隐私边界**：绝不上传对话正文、Prompt、模型回复、本地文件路径或原始邮箱；仅上传可选成员展示名、加盐哈希 `member_id` / `conv_id_hash`、模型名、Token 数值与额度快照。
 - **跨平台极致轻量服务端**：单二进制 Rust 服务端（`axum` + `tokio` 最小特性 + `rusqlite` bundled WAL），支持 **macOS** 与 **Linux**，无需外部数据库，空闲 CPU ≈ 0%，常驻内存约 **5–6 MiB**，热缓存查询响应 `< 1 ms`。
 - **高效且可读的历史留档**：每轮周重置自动归档到 SQLite，并在 `<data_dir>/history/` 生成人类直接可读的 JSON 与 Markdown 周报表格；断网延迟补传的旧周期记录自动落入对应历史周报并更新留档，不污染新周期。
 
@@ -47,8 +47,8 @@ family-usage-plug/
     │   └── tracker.mjs                 # 毫秒级非阻塞本地采集与后台同步触发器
     ├── shared/
     │   ├── config.mjs                  # 域名 / ip:port 规范化、连通性测试与配置存储
-    │   ├── identity.mjs                # GetUserStatus 账户名与加盐哈希 member_id
-    │   ├── ls_client.mjs               # 本地 Antigravity LS RPC 客户端
+    │   ├── identity.mjs                # 邮箱哈希与展示名
+    │   ├── account_state.mjs           # 状态栏快照、账号绑定和会话归属
     │   ├── pricing.mjs                 # 模型 API 单价同步与计算
     │   ├── quota_parser.mjs            # 仅周额度解析与重置跃迁检测
     │   ├── store.mjs                   # 跨根目录日志发现、原子文件读写与进程锁
@@ -153,7 +153,7 @@ agy plugin validate ./plugin --strict
    - 域名示例：`quota.example.com`（自动补全为 `https://quota.example.com`）或 `https://quota.example.com`
    - 局域网 / IP 示例：`192.168.1.10:8787`（自动补全为 `http://192.168.1.10:8787`）或 `http://192.168.1.10:8787`
    - 本地示例：`127.0.0.1:8787`、`localhost:8787`、`[::1]:8787`
-3. 填写 **家庭组令牌（`groupToken`）**与 **同步间隔**（默认 `300` 秒）。**成员识别**锁定为**按账户**，**昵称**只读显示 Antigravity 账户名。
+3. 填写 **家庭组令牌（`groupToken`）**与 **同步间隔**（默认 `300` 秒）。**成员识别**锁定为**按账户**，**昵称**只读显示已绑定的展示名。
 4. 点击 **「测试连接」** 确认连通性与鉴权通过后，点击 **「保存设置」**。
 
 #### 方式 B：通过 CLI 配置（适合 `agy` CLI 或无界面环境）
@@ -180,7 +180,31 @@ node ./plugin/bin/family_usage_cli.mjs history
 node ./plugin/bin/family_usage_cli.mjs pricing
 ```
 
-### 3. 在 `agy` CLI 对话中直接查询（MCP 工具）
+### 3. 确认用量归属
+
+交互式 CLI 在自己的 `~/.gemini/antigravity-cli/settings.json` 中配置以下状态栏命令。已有自定义状态栏时，可以在自己的脚本中把同一份 stdin JSON 转给插件脚本。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "~/.gemini/config/plugins/agy-family-usage/bin/run_statusline.sh",
+    "stack_with_default": true
+  }
+}
+```
+
+按 [Google CLI 状态栏契约](https://antigravity.google/docs/cli/statusline/) 读取 `email`、`conversation_id`、`plan_tier` 和 `quota`。邮箱在本机规范化并哈希。至少一位家庭成员需要运行已配置的交互式 CLI 来提供周额度更新，签入方式和额度桶由 Antigravity 决定。账号信息不完整时，用量保留在本机队列。
+
+使用 App 或无界面 CLI 的单账号机器，可在终端显式绑定。命令从输入读取邮箱，设置适用于尚无归属的本机用量，包括本机已收集的待归属记录。已有明确归属的对话及待传事件继续使用原账号。共用设备上有多个账号时，交互式 CLI 可分别标识各自的对话。
+
+```bash
+node ./plugin/bin/family_usage_cli.mjs bind-account --name "我的展示名"
+```
+
+插件使用 [Lifecycle Hooks](https://antigravity.google/docs/hooks) 提供的会话和日志路径、[插件 MCP 配置](https://antigravity.google/docs/build-plugins#plugin-path-variables) 与 [Sidecar](https://antigravity.google/docs/sidecars)。日志内部的模型和 token 字段，以及 App 附带的 Sidecar 网页桥接，受客户端版本影响。项目通过 Google CLI 的严格校验检查插件清单。
+
+### 4. 在 `agy` CLI 对话中直接查询（MCP 工具）
 
 插件内置零依赖 Stdio MCP 服务（`mcp_config.json`），安装后可在 `agy` CLI 中直接使用：
 - `family_usage_summary`：查看家庭组本周汇总（支持 `pool: all | gemini | claude_gpt`）
@@ -189,6 +213,17 @@ node ./plugin/bin/family_usage_cli.mjs pricing
 - `family_usage_pricing`：查看服务端当前下发的模型 API 单价表与周基准配置
 
 ---
+
+## 迁移旧的设备成员
+
+确认旧设备成员的全部事件都归同一个账号，并备份 SQLite 后，在服务端使用 `merge-member`。下面的命令先只读预览。复核事件数、重复数和受影响周期后，加 `--apply` 执行，再重启服务以重载内存汇总。
+
+```bash
+agy-family-usage-server merge-member --data-dir ./data \
+  --device-id 'dev_…' --account-id 'usr_…' --expect-events 14
+```
+
+迁移会合并周期报告、刷新涉及的历史归档，并保留完全相同的事件一份。发现内容冲突或事件数与预期不符时停止。新版服务端的同步写入接受邮箱哈希身份，既有的其他历史成员仍可查询。
 
 ## 三、服务端本机配置写入接口（模型单价表 & 周额度基准）
 
@@ -248,7 +283,7 @@ cd plugin && npm test
 agy plugin validate ./plugin --strict
 ```
 
-- **自动化测试**：Rust 服务端 **20/20** 通过（5 单元测试和 15 集成测试），插件 `node:test` **15/15** 通过，`agy plugin validate ./plugin --strict` 通过。
+- **自动化测试**：Rust 服务端单元测试与集成测试通过，插件 `node:test` **15/15** 通过，`agy plugin validate ./plugin --strict` 通过。
 - **端到端联调**：启动真实 Release 二进制验证多成员跨池同步、±4 分钟重置时间共识归一、5 分钟节流与手动刷新、周基准与模型单价写入及重算、Google 周中提前重置自动归档与延迟事件回填、以及无敏感对话正文/邮箱泄露。
 - **资源占用与性能实测**：
   - Hook 本地执行耗时：**~15 ms**（远低于 3s 限制，不阻塞对话）

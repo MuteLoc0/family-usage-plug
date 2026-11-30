@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { createInterface } from 'node:readline/promises';
+import { bindAccount } from '../shared/account_state.mjs';
 import { parseArgs } from 'node:util';
 import { saveConfig } from '../shared/config.mjs';
 import { POOLS, resolveDataDir } from '../shared/store.mjs';
@@ -32,6 +34,7 @@ function printSummary(view, pool = 'all') {
     : !view.config.enabled ? 'Sync is paused.'
       : sync.lastError ? 'Last sync failed. ' + sync.lastError
         : sync.lastSyncAt ? 'Last sync  ' + date(sync.lastSyncAt) : 'Waiting for first sync.');
+  if (view.waitingForAccount) console.log('Some events are waiting for an account binding.');
   const selected = selectSummary(summary, pool);
   if (!selected) return;
   const pools = pool === 'all' ? Object.values(selected.pools) : [selected];
@@ -62,6 +65,7 @@ function printPricing(pricing) {
 
 const usage = `Usage: agy-family-usage <command>
 
+  bind-account [--name DISPLAY_NAME]
   status [--pool all|gemini|claude_gpt]
   sync [--pool all|gemini|claude_gpt]
   history [--pool all|gemini|claude_gpt] [--limit 52]
@@ -79,12 +83,30 @@ async function main() {
   const options = command === 'config' ? {
     server: stringOption, token: stringOption, nickname: stringOption, interval: stringOption,
     'identity-mode': stringOption, enabled: stringOption,
-  } : command === 'history' ? { pool: stringOption, limit: stringOption }
+  } : command === 'bind-account' ? { name: stringOption } : command === 'history' ? { pool: stringOption, limit: stringOption }
     : ['status', 'sync'].includes(command) ? { pool: stringOption } : {};
   const { values } = parseArgs({ args, options });
   if (values.pool) selectSummary(null, values.pool);
 
   switch (command) {
+    case 'bind-account': {
+      let email;
+      if (process.stdin.isTTY) {
+        const reader = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          email = await reader.question('Antigravity account email: ');
+        } finally {
+          reader.close();
+        }
+      } else {
+        const chunks = [];
+        for await (const chunk of process.stdin) chunks.push(chunk);
+        email = Buffer.concat(chunks).toString('utf8');
+      }
+      await bindAccount(dataDir, email, values.name);
+      console.log('Account bound for conversations without an existing owner.');
+      break;
+    }
     case 'status':
       printSummary(clientView(dataDir), values.pool);
       break;
