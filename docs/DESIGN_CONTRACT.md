@@ -497,6 +497,7 @@ Note: If a pool has no active cycle yet, `pools.<pool_id>` is still present with
    - **First cycle for a pool** (or after a multi-week gap where `inferred_start > prev.next_reset_at + 7d`): `last_reset_at = inferred_start` (a full preceding week).
    - **Normal consecutive rollover** (`prev.next_reset_at - reset_tolerance_ms <= inferred_start <= prev.next_reset_at + 7d`): chain contiguously with `last_reset_at = prev.next_reset_at` (zero gaps/overlaps during idle periods), while `next_reset_at` tracks the consensus Antigravity `resetTime`.
    - **Google ad-hoc / mid-week early reset** (`inferred_start < prev.next_reset_at - reset_tolerance_ms`, when `new_next_reset_at > prev.next_reset_at + reset_tolerance_ms` or `remaining_fraction` jumped `>= 0.15`): close & archive `prev` with its end truncated to `inferred_start` (`prev.next_reset_at = inferred_start`), and start the new cycle at `last_reset_at = inferred_start`, `next_reset_at = new_next_reset_at`. This prevents future start dates and cleanly splits pre-reset vs post-reset usage!
+   - **Mid-week quota-only refill (unchanged `reset_time`)**: when the official weekly `reset_time` stays at its original future timestamp, but `remaining_fraction` is topped up (jumps `>= 0.15` or refills from `<= 0.95` to `1.0`), the client anchors the new cycle's `last_reset_at` at the observation time while retaining the original `next_reset_at`. The server truncates and archives the previous cycle as `[original_start, refill_at]`, immediately opens a new active cycle `[refill_at, original_next_reset_at]` and splits events across `refill_at`, filters out stale pre-refill snapshots, and prevents duplicate splits when multiple members observe the same refill; once the original `next_reset_at` arrives, normal contiguous cross-week rollover resumes.
 3. **Tolerance Window**: `reset_tolerance_ms = reset_tolerance_sec * 1000` (default `600_000` ms = ±10 minutes).
 4. **Consensus Update within Same Cycle** (`|reported_next - active.next_reset_at_ms| <= reset_tolerance_ms`):
    - Store/update `(cycle_id, member_id)` report in `cycle_reset_reports`.
@@ -505,11 +506,12 @@ Note: If a pool has no active cycle yet, `pools.<pool_id>` is still present with
      - Else if `>= 2` reports have `reset_confidence >= 2`, take the median of those reports; set cycle `reset_confidence = 2`.
      - Else retain the single valid report.
    - For the first cycle (not chained from a previous cycle), `last_reset_at_ms = next_reset_at_ms - 7 * 86_400_000`; for a chained cycle, `last_reset_at_ms` stays pinned to `prev_cycle.next_reset_at_ms`.
-   - Update `official_remaining_fraction` whenever `observed_at_ms >= active.official_snapshot_at_ms` (or none recorded yet).
+   - Update `official_remaining_fraction` whenever `observed_at_ms >= active.official_snapshot_at_ms` (or none recorded yet), ignoring stale snapshots observed before a mid-week refill's `active.last_reset_at_ms`.
 5. **Cross-Week Rollover & Auto-Archiving**:
    - Triggered when a snapshot for `pool_id` reports:
      - `reported_next_reset_at_ms > active.next_reset_at_ms + reset_tolerance_ms` (new weekly `resetTime` rolled forward), OR
-     - `reset_confidence == 3` AND `remaining_fraction` jumped by `>= 0.15` above `active.official_remaining_fraction` with `observed_at_ms > active.official_snapshot_at_ms` (if `next_reset_at_ms` is absent because remaining is `1.0`, use `observed_at_ms + 7d` as provisional `next_reset_at_ms` until real `resetTime` arrives).
+     - `reset_confidence == 3` AND `remaining_fraction` jumped by `>= 0.15` above `active.official_remaining_fraction` with `observed_at_ms > active.official_snapshot_at_ms` (if `next_reset_at_ms` is absent because remaining is `1.0`, use `observed_at_ms + 7d` as provisional `next_reset_at_ms` until real `resetTime` arrives), OR
+     - Mid-week quota-only refill with unchanged future `next_reset_at_ms` (`remaining_fraction` jumped `>= 0.15` or refilled from `<= 0.95` to `1.0` with `observed_at_ms > active.official_snapshot_at_ms`), truncating the closing cycle to `[original_start, refill_at]`, splitting events across `refill_at`, opening `[refill_at, original_next_reset_at]`, filtering stale pre-refill snapshots, and guarding against duplicate splits from other members.
    - Action inside a SQLite transaction (then file export):
      1. Compute final pool summary for the closing cycle.
      2. Write frozen member rows into `cycle_member_archives` and `status = 'archived'`, `archived_at_ms = now_ms`.
@@ -568,11 +570,11 @@ Environment variables & CLI flags (CLI overrides env):
    - `serverUrl`: accepts domain (`quota.example.com`, `https://quota.example.com`) OR `ip:port` (`192.168.1.10:8787`, `http://192.168.1.10:8787`, `[::1]:8787`). Domain without scheme -> `https://`; IP/localhost without scheme -> `http://`. Strips trailing slash.
    - `groupToken`: Bearer token string.
    - The normalized email hash identifies an account across surfaces and devices. The optional display name is stored separately. A device ID is used as source metadata.
-   - `accounts.json` stores hashed conversation ownership, explicitly bound account identity and per-account quota snapshots. The CLI status line supplies signed-in email and quota observations. Missing account information leaves previous ownership intact.
-   - The outbox retains events with unresolved ownership. Each uploaded batch contains events and quota snapshots for one account. Explicit binding claims the unowned local entries; an already owned event retains its original account.
+   - `accounts.json` stores hashed conversation ownership, explicitly bound account identity and per-account quota snapshots. The CLI status line supplies signed-in email and quota observations. Missing account information leaves previous ownership intact. If the same conversation is touched sequentially by multiple accounts, it is marked as conflicted so unowned events no longer linger in the local outbox.
+   - The outbox retains events with unresolved ownership (excluding conflicted multi-account conversations). Each uploaded batch contains events and quota snapshots for one account, and sync prioritizes account batches carrying quota snapshots. Explicit binding claims the unowned local entries; an already owned event retains its original account.
    - `syncIntervalSec`: default `300` (5 minutes; min `30`).
 4. **Hook Non-Blocking Contract (`hooks/tracker.mjs`, 3s timeout)**:
-   - Reads stdin payload, performs a bounded local transcript scan, appends sanitized delta events into `outbox.jsonl` (deduped locally by `(conv_id_hash, step_index)`), NEVER performs remote HTTP inside the hook!
+   - Reads stdin payload, performs a bounded local transcript scan (preferring the latest per-account weekly quota snapshots in `accounts.json` over legacy `weekly_quota.json` for the local scan window), appends sanitized delta events into `outbox.jsonl` (deduped locally by `(conv_id_hash, step_index)`), NEVER performs remote HTTP inside the hook!
    - Spawns `bin/sync_worker.mjs` with `{ detached: true, stdio: 'ignore' }` + `.unref()` ONLY when:
      - `serverUrl` and `groupToken` are configured, AND
      - (`eventName === 'SessionStart'` and `now - lastSyncAt >= 15_000`) OR (`now - lastSyncAt >= syncIntervalSec * 1000`).

@@ -1,6 +1,8 @@
 import { DAY_MS } from './store.mjs';
 
 const WEEKLY_BUCKETS = { 'gemini-weekly': 'gemini', '3p-weekly': 'claude_gpt' };
+const NEXT_RESET_TOLERANCE_MS = 30 * 60_000;
+const MID_WEEK_ANCHOR_MARGIN_MS = 600_000;
 
 export function parseStatusLineQuota(quota) {
   const buckets = {};
@@ -21,15 +23,27 @@ export function updateWeeklySnapshots(previous = {}, buckets, nowMs) {
     const prior = previous[pool];
     if (Date.parse(prior?.observed_at) >= nowMs) continue;
     const hasNext = Number.isFinite(bucket.next);
-    const nextJump = hasNext && bucket.next - Date.parse(prior?.next_reset_at) > 30 * 60_000;
+    const priorNext = Date.parse(prior?.next_reset_at);
+    const priorLast = Date.parse(prior?.last_reset_at);
+    const sameNext = hasNext && Number.isFinite(priorNext)
+      && Math.abs(bucket.next - priorNext) <= NEXT_RESET_TOLERANCE_MS;
+    const nextJump = hasNext && bucket.next - priorNext > NEXT_RESET_TOLERANCE_MS;
     const fractionJump = prior?.remaining_fraction != null && bucket.remaining != null
-      && bucket.remaining - prior.remaining_fraction >= 0.15 - Number.EPSILON;
+      && (bucket.remaining - prior.remaining_fraction >= 0.15 - Number.EPSILON
+        || (bucket.remaining >= 1 - 1e-6 && prior.remaining_fraction <= 0.95 + Number.EPSILON));
     const transition = nextJump || fractionJump;
+    const midWeekRefill = fractionJump && !nextJump && sameNext;
     const sameCycle = !transition && prior?.reset_confidence === 3
-      && (!hasNext || bucket.next === Date.parse(prior.next_reset_at)
-        || (!prior.next_reset_at && Math.abs(bucket.next - 7 * DAY_MS - Date.parse(prior.last_reset_at)) <= 600_000));
-    const resetMs = hasNext ? bucket.next - 7 * DAY_MS : transition ? nowMs
-      : sameCycle ? Date.parse(prior.last_reset_at) : NaN;
+      && (!hasNext || sameNext
+        || (!prior.next_reset_at && Math.abs(bucket.next - 7 * DAY_MS - priorLast) <= MID_WEEK_ANCHOR_MARGIN_MS));
+    const keepPriorAnchor = sameCycle && sameNext && Number.isFinite(priorLast)
+      && priorLast > bucket.next - 7 * DAY_MS + MID_WEEK_ANCHOR_MARGIN_MS;
+    const resetMs = midWeekRefill ? nowMs
+      : keepPriorAnchor ? priorLast
+      : hasNext ? bucket.next - 7 * DAY_MS
+      : transition ? nowMs
+      : sameCycle ? priorLast
+      : NaN;
     snapshots[pool] = {
       pool_id: pool,
       observed_at: new Date(nowMs).toISOString(),

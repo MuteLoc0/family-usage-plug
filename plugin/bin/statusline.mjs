@@ -9,8 +9,11 @@ try {
   const env = { ...process.env, AGY_FAMILY_CLIENT_KIND: 'cli' };
   const dataDir = resolveDataDir(env);
   const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (await observeStatusLine(dataDir, input)) {
-    await scheduleDetachedSync({ env, dataDir, reason: 'interval' });
+  const change = await observeStatusLine(dataDir, input);
+  if (change) {
+    await scheduleDetachedSync({
+      env, dataDir, reason: 'interval', bypassCooldown: Boolean(change.bypassCooldown),
+    });
   }
 } catch {
   // The optional status line command keeps the built-in status line available.

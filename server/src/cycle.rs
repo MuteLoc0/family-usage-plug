@@ -143,10 +143,15 @@ pub fn apply_snapshot(
         .transpose()?;
     let cycle = active(db, pool)?;
     let confidence = snapshot.reset_confidence;
-    let jumped = confidence == 3
+    let jumped = confidence >= 2
         && cycle.as_ref().is_some_and(|cycle| {
-            matches!((remaining, cycle.remaining, cycle.observed), (Some(new), Some(old), Some(at))
-            if new - old >= 0.15 - f64::EPSILON && observed > at)
+            matches!(
+                (remaining, cycle.remaining, cycle.observed),
+                (Some(new), Some(old), Some(at))
+                    if observed > at
+                        && (new - old >= 0.15 - f64::EPSILON
+                            || (new >= 1.0 - 1e-6 && old <= 0.95 + f64::EPSILON))
+            )
         });
 
     let estimated = explicit_next.is_none()
@@ -205,14 +210,29 @@ pub fn apply_snapshot(
         )?;
     } else if next > current.next + tolerance || jumped {
         let mut inferred_start = next - WEEK;
+        let mut mid_cycle_refill = false;
         if jumped && inferred_start <= current.last {
-            // A transition can arrive with the prior resetTime still attached.
-            inferred_start = observed;
-            report.last = observed;
-            report.next = observed + WEEK;
-            report.provisional = true;
+            if let Some(exp) = explicit_next
+                .filter(|&exp| exp > observed + tolerance && exp <= current.next + tolerance)
+            {
+                // A mid-cycle quota refill keeps the upcoming weekly deadline unchanged.
+                let anchor = reported_last
+                    .filter(|&last| last > current.last && last <= observed && last < exp)
+                    .unwrap_or(observed);
+                inferred_start = anchor;
+                report.last = anchor;
+                report.next = exp;
+                report.provisional = false;
+                mid_cycle_refill = true;
+            } else {
+                // A transition can arrive with the prior resetTime still attached.
+                inferred_start = observed;
+                report.last = observed;
+                report.next = observed + WEEK;
+                report.provisional = true;
+            }
         }
-        let (end, start) = if inferred_start < current.next - tolerance {
+        let (end, start) = if mid_cycle_refill || inferred_start < current.next - tolerance {
             (inferred_start, inferred_start)
         } else if inferred_start <= current.next + WEEK {
             (current.next, current.next)
@@ -240,7 +260,7 @@ pub fn apply_snapshot(
             params![new_id, current.id, start],
         )?;
         return Ok(Some(current.id));
-    } else if (next - current.next).abs() > tolerance {
+    } else if (next - current.next).abs() > tolerance || observed < current.last {
         return Ok(None);
     }
 

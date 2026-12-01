@@ -127,23 +127,46 @@ impl Server {
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let body = body.map(|body| body.to_string()).unwrap_or_default();
-        write!(
-            stream,
+        let mut request = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
             body.len(),
-        ).unwrap();
+        );
         if let Some(token) = token {
-            write!(stream, "Authorization: Bearer {token}\r\n").unwrap();
+            request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
         if !body.is_empty() {
-            write!(stream, "Content-Type: application/json\r\n").unwrap();
+            request.push_str("Content-Type: application/json\r\n");
         }
         for (name, value) in headers {
-            write!(stream, "{name}: {value}\r\n").unwrap();
+            request.push_str(&format!("{name}: {value}\r\n"));
         }
-        write!(stream, "\r\n{body}").unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
+        request.push_str("\r\n");
+        request.push_str(&body);
+        if let Err(error) = stream.write_all(request.as_bytes())
+            && !matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            panic!("failed to write request: {error}");
+        }
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ConnectionReset
+                        && has_complete_http_response(&raw) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("failed to read response: {error}"),
+            }
+        }
+        let response = String::from_utf8(raw).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         (
             headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
@@ -180,6 +203,25 @@ impl Drop for Server {
         self.stop();
         fs::remove_dir_all(&self.dir).unwrap();
     }
+}
+
+fn has_complete_http_response(raw: &[u8]) -> bool {
+    let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(headers) = std::str::from_utf8(&raw[..header_end]) else {
+        return false;
+    };
+    let body = &raw[header_end + 4..];
+    for line in headers.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+            && let Ok(expected) = value.trim().parse::<usize>()
+        {
+            return body.len() >= expected;
+        }
+    }
+    !headers.is_empty()
 }
 
 fn upload(member: &str, snapshots: Vec<Value>, events: Vec<Value>) -> Value {
@@ -707,6 +749,151 @@ fn transition_at_full_quota_can_start_with_an_estimated_reset() {
             .len(),
         1
     );
+}
+
+#[test]
+fn mid_week_quota_refill_keeps_deadline_splits_events_and_prevents_double_split() {
+    let server = Server::new();
+    let refill_at = "2026-11-30T10:00:00Z";
+    let first = server.sync(
+        "Alice",
+        vec![gemini(BEFORE, RESET, 0.25, 2)],
+        vec![
+            event(1, "2026-11-30T09:59:59Z", 1_000_000),
+            event(2, refill_at, 2_000_000),
+        ],
+    );
+    let first_id = cycle_id(&first);
+
+    // Mid-week quota refill: remaining jumps 0.25 -> 1.0 while next_reset_at stays RESET.
+    let refilled = server.sync(
+        "Alice",
+        vec![gemini(refill_at, RESET, 1.0, 3)],
+        vec![
+            event(3, "2026-11-30T09:58:00Z", 3_000_000),
+            event(4, "2026-11-30T10:05:00Z", 4_000_000),
+        ],
+    );
+    let refill_cycle_id = cycle_id(&refilled);
+    assert_ne!(refill_cycle_id, first_id);
+    assert_eq!(refilled["ingest"]["archived_cycle_events"], 1);
+    assert_eq!(pool(&refilled)["last_reset_at"], refill_at);
+    assert_eq!(pool(&refilled)["next_reset_at"], RESET);
+    close_to(&pool(&refilled)["official_remaining_fraction"], 1.0);
+    close_to(&pool(&refilled)["tracked_cost_usd"], 90.0);
+
+    let archived_first = history(&server, first_id);
+    assert_eq!(archived_first["status"], "archived");
+    assert_eq!(archived_first["last_reset_at"], START);
+    assert_eq!(archived_first["next_reset_at"], refill_at);
+    close_to(&archived_first["tracked_cost_usd"], 60.0);
+    assert!(
+        std::path::Path::new(archived_first["archive_json_path"].as_str().unwrap()).is_file()
+    );
+
+    // Stale pre-refill snapshot (observed < refill_at) is ignored and must not pollute reports.
+    let stale = server.sync(
+        "Charlie",
+        vec![gemini(
+            "2026-11-30T09:30:00Z",
+            "2026-12-03T07:06:00Z",
+            0.20,
+            3,
+        )],
+        vec![event(5, "2026-11-30T09:00:00Z", 1_000_000)],
+    );
+    assert_eq!(cycle_id(&stale), refill_cycle_id);
+    assert_eq!(pool(&stale)["last_reset_at"], refill_at);
+    assert_eq!(pool(&stale)["next_reset_at"], RESET);
+    assert_eq!(pool(&stale)["reset_reporters"], 1);
+    close_to(&pool(&stale)["official_remaining_fraction"], 1.0);
+    assert_eq!(stale["ingest"]["archived_cycle_events"], 1);
+    close_to(&history(&server, first_id)["tracked_cost_usd"], 75.0);
+
+    // Subsequent same-cycle sync preserves last_reset_at = refill_at.
+    let same_cycle = server.sync(
+        "Alice",
+        vec![gemini("2026-11-30T10:10:00Z", RESET, 0.98, 2)],
+        vec![],
+    );
+    assert_eq!(cycle_id(&same_cycle), refill_cycle_id);
+    assert_eq!(pool(&same_cycle)["last_reset_at"], refill_at);
+    assert_eq!(pool(&same_cycle)["next_reset_at"], RESET);
+
+    // Second member comes online 20 minutes later with 0.95 / confidence=3: no double split.
+    let second_member = server.sync(
+        "Bob",
+        vec![gemini("2026-11-30T10:20:00Z", RESET, 0.95, 3)],
+        vec![event(6, "2026-11-30T10:15:00Z", 1_000_000)],
+    );
+    assert_eq!(cycle_id(&second_member), refill_cycle_id);
+    assert_eq!(pool(&second_member)["last_reset_at"], refill_at);
+    assert_eq!(pool(&second_member)["next_reset_at"], RESET);
+    assert_eq!(pool(&second_member)["reset_reporters"], 2);
+    close_to(&pool(&second_member)["official_remaining_fraction"], 0.95);
+    close_to(&pool(&second_member)["tracked_cost_usd"], 105.0);
+
+    // Normal weekly rollover at RESET opens [RESET, SECOND_RESET] and archives [refill_at, RESET].
+    let rolled = server.sync(
+        "Alice",
+        vec![gemini("2026-12-03T08:00:00Z", SECOND_RESET, 0.99, 3)],
+        vec![event(7, RESET, 1_000_000)],
+    );
+    assert_ne!(cycle_id(&rolled), refill_cycle_id);
+    assert_eq!(pool(&rolled)["last_reset_at"], RESET);
+    assert_eq!(pool(&rolled)["next_reset_at"], SECOND_RESET);
+    close_to(&pool(&rolled)["tracked_cost_usd"], 15.0);
+
+    let archived_second = history(&server, refill_cycle_id);
+    assert_eq!(archived_second["last_reset_at"], refill_at);
+    assert_eq!(archived_second["next_reset_at"], RESET);
+    close_to(&archived_second["tracked_cost_usd"], 105.0);
+}
+
+#[test]
+fn cold_start_small_refill_with_confidence_2_splits_cycle_without_double_split() {
+    let server = Server::new();
+    let first = server.sync(
+        "Alice",
+        vec![gemini(BEFORE, RESET, 0.90, 2)],
+        vec![event(1, BEFORE, 1_000_000)],
+    );
+    let first_id = cycle_id(&first);
+
+    // Cold-start member (confidence = 2) syncs first after small refill 0.90 -> 1.00.
+    let anchor = "2026-11-30T12:00:00Z";
+    let mut cold_refill = gemini("2026-11-30T12:05:00Z", RESET, 1.0, 2);
+    cold_refill["last_reset_at"] = json!(anchor);
+    let refilled = server.sync(
+        "Bob",
+        vec![cold_refill],
+        vec![event(2, "2026-11-30T12:02:00Z", 2_000_000)],
+    );
+    let refill_cycle_id = cycle_id(&refilled);
+    assert_ne!(refill_cycle_id, first_id);
+    assert_eq!(pool(&refilled)["last_reset_at"], anchor);
+    assert_eq!(pool(&refilled)["next_reset_at"], RESET);
+    assert_eq!(pool(&refilled)["reset_confidence"], 2);
+    close_to(&pool(&refilled)["official_remaining_fraction"], 1.0);
+    close_to(&pool(&refilled)["tracked_cost_usd"], 30.0);
+
+    let archived = history(&server, first_id);
+    assert_eq!(archived["last_reset_at"], START);
+    assert_eq!(archived["next_reset_at"], anchor);
+    close_to(&archived["tracked_cost_usd"], 15.0);
+
+    // Original member later reports 0.95 / confidence = 3: stays in the refilled cycle.
+    let followup = server.sync(
+        "Alice",
+        vec![gemini("2026-11-30T12:25:00Z", RESET, 0.95, 3)],
+        vec![],
+    );
+    assert_eq!(cycle_id(&followup), refill_cycle_id);
+    assert_eq!(pool(&followup)["last_reset_at"], anchor);
+    assert_eq!(pool(&followup)["next_reset_at"], RESET);
+    assert_eq!(pool(&followup)["reset_confidence"], 3);
+    assert_eq!(pool(&followup)["reset_reporters"], 2);
+    close_to(&pool(&followup)["official_remaining_fraction"], 0.95);
 }
 
 #[test]

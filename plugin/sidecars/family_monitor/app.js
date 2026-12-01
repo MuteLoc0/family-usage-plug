@@ -89,7 +89,8 @@ function renderStatus() {
   else if (!config.enabled) text = '同步已暂停';
   else if (refreshing || sync.inProgress) text = '正在同步';
   else if (sync.lastError) [text, kind] = ['上次同步失败', 'error'];
-  else if (!state.accountReady || state.waitingForAccount) text = '有用量待确认账号';
+  else if (state.waitingForAccount) text = '有用量待确认账号';
+  else if (!state.accountReady) text = '待确认账号';
   else if (sync.lastSyncAt) [text, kind] = ['已同步', 'success'];
   status.textContent = text + lastSync;
   status.dataset.kind = kind;

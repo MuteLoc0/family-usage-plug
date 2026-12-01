@@ -14,6 +14,26 @@ import {
 export const CLIENT_VERSION = '0.1.1';
 const WORKER = fileURLToPath(new URL('../bin/sync_worker.mjs', import.meta.url));
 const STARTUP_DEBOUNCE_MS = 15_000;
+const INGEST_FIELDS = [
+  'received_events', 'inserted_events', 'updated_events',
+  'archived_cycle_events', 'out_of_range_events',
+];
+
+function latestPoolSnapshots(accounts, nowMs) {
+  const snapshots = {};
+  for (const profile of Object.values(accounts?.profiles || {})) {
+    for (const [pool, snapshot] of Object.entries(profile?.snapshots || {})) {
+      if (!Object.hasOwn(POOLS, pool) || !snapshot || typeof snapshot !== 'object') continue;
+      const observed = Date.parse(snapshot.observed_at);
+      if (!Number.isFinite(observed) || !Number.isFinite(Date.parse(snapshot.last_reset_at))) continue;
+      if (snapshot.next_reset_at && Date.parse(snapshot.next_reset_at) <= nowMs) continue;
+      if (!snapshots[pool] || observed > Date.parse(snapshots[pool].observed_at)) {
+        snapshots[pool] = snapshot;
+      }
+    }
+  }
+  return snapshots;
+}
 
 function scopeOf(config) {
   return isConfigured(config) ? sha256(JSON.stringify([config.serverUrl, config.groupToken])) : null;
@@ -37,12 +57,12 @@ export function clientView(dataDir) {
   const scope = scopeOf(config);
   const { groupToken, ...masked } = config;
   const accounts = readAccounts(dataDir);
-  const profile = accounts.profiles[accounts.binding]
-    || (Object.keys(accounts.profiles).length === 1 ? Object.values(accounts.profiles)[0] : null);
+  const profiles = Object.values(accounts.profiles);
+  const profile = accounts.profiles[accounts.binding] || (profiles.length === 1 ? profiles[0] : null);
   return {
     config: { ...masked, hasGroupToken: Boolean(groupToken) },
     accountName: profile?.name || '',
-    accountReady: Boolean(profile),
+    accountReady: Boolean(accounts.binding && accounts.profiles[accounts.binding]) || profiles.length > 0,
     waitingForAccount: [...readOutbox(dataDir).values()].some(event => !event.memberId),
     configured: isConfigured(config),
     summary: scope && state.cacheScope === scope ? readJson(join(dataDir, 'cached_summary.json')) : null,
@@ -56,13 +76,17 @@ export function clientView(dataDir) {
   };
 }
 
-export function collectLocal({ dataDir, env, config, nowMs, target, deadline, byteLimit }) {
+export function collectLocal({ dataDir, env, config, nowMs = Date.now(), target, deadline, byteLimit }) {
   const scope = scopeOf(config);
   const state = readSyncState(dataDir);
   const current = scope && state.cacheScope === scope;
   const pricing = current ? loadPricingConfig(dataDir) : DEFAULT_PRICING_CONFIG;
   const accounts = readAccounts(dataDir);
-  const quota = readJson(join(dataDir, 'weekly_quota.json'), { aliases: {} });
+  const legacyQuota = readJson(join(dataDir, 'weekly_quota.json'), null);
+  const quota = {
+    aliases: legacyQuota?.aliases && typeof legacyQuota.aliases === 'object' ? legacyQuota.aliases : {},
+    snapshots: latestPoolSnapshots(accounts, nowMs),
+  };
   const outbox = collectToOutbox({
     dataDir, roots: resolveAppDataDirs(env), quota, pricing, target, deadline, byteLimit, nowMs,
     authoritative: current ? state.cycles : undefined, scope,
@@ -71,9 +95,17 @@ export function collectLocal({ dataDir, env, config, nowMs, target, deadline, by
   let accountsChanged = false;
   for (const [key, event] of outbox) {
     const conversation = event.conv_id_hash;
-    const owner = Object.hasOwn(accounts.conversations, conversation)
+    const knownConversation = Object.hasOwn(accounts.conversations, conversation);
+    if (knownConversation && accounts.conversations[conversation] === null) {
+      if (!event.memberId) {
+        outbox.delete(key);
+        queueChanged = true;
+      }
+      continue;
+    }
+    const owner = knownConversation
       ? accounts.conversations[conversation] : event.memberId || accounts.binding;
-    if (owner && !Object.hasOwn(accounts.conversations, conversation)) {
+    if (owner && !knownConversation) {
       accounts.conversations[conversation] = owner;
       accountsChanged = true;
     }
@@ -88,7 +120,7 @@ export function collectLocal({ dataDir, env, config, nowMs, target, deadline, by
 }
 
 export async function scheduleDetachedSync({
-  reason, env = process.env, dataDir = resolveDataDir(env), nowMs = Date.now(),
+  reason, env = process.env, dataDir = resolveDataDir(env), nowMs = Date.now(), bypassCooldown = false,
 }) {
   const connection = loadConfig(dataDir);
   if (activeConfig(connection)) return false;
@@ -101,7 +133,7 @@ export async function scheduleDetachedSync({
       if (activeConfig(config)) return null;
       const scope = scopeOf(config);
       const state = readSyncState(dataDir);
-      if (!isDue(config, state, scope, reason, nowMs)) return null;
+      if (!bypassCooldown && !isDue(config, state, scope, reason, nowMs)) return null;
       const token = randomUUID();
       writeSyncState(dataDir, {
         ...state, attemptScope: scope, lastSyncAttemptAt: new Date(nowMs).toISOString(), reservation: token,
@@ -165,6 +197,9 @@ export async function syncNow({
   reservation = null, now = Date.now,
 } = {}) {
   if (!['startup', 'interval', 'manual', 'cli'].includes(reason)) throw new Error('Unknown sync reason.');
+  if (reservation && (activeConfig(loadConfig(dataDir)) || readSyncState(dataDir).reservation !== reservation)) {
+    return { ok: false, status: 'superseded', ...clientView(dataDir) };
+  }
   const release = acquireLock(dataDir, 'sync.lock');
   if (!release) return { ok: false, status: 'busy', ...clientView(dataDir) };
   let attempt = reservation;
@@ -216,15 +251,23 @@ export async function syncNow({
           events: [...sent.values()].map(({ priced }) => priced),
         } });
       }
+      batches.sort((a, b) => Number(b.body.quota_snapshots.length > 0) - Number(a.body.quota_snapshots.length > 0));
       return batches;
     });
     if (!pending) return { ok: false, status: 'superseded', ...clientView(dataDir) };
 
     let response;
+    let ingest;
     for (const batch of pending.length ? pending : [{ sent: new Map(), body: undefined }]) {
       response = batch.body
         ? await requestServer(config, '/api/v1/sync', { method: 'POST', body: batch.body })
         : await requestServer(config, '/api/v1/summary');
+      if (batch.body && response?.ingest && typeof response.ingest === 'object') {
+        ingest ||= Object.fromEntries(INGEST_FIELDS.map((field) => [field, 0]));
+        for (const field of INGEST_FIELDS) {
+          if (Number.isFinite(response.ingest[field])) ingest[field] += response.ingest[field];
+        }
+      }
       const accepted = await withStateLock(dataDir, () => {
         if (scopeOf(loadConfig(dataDir)) !== scope) return false;
         const state = readSyncState(dataDir);
@@ -241,7 +284,7 @@ export async function syncNow({
       });
       if (!accepted) return { ok: false, status: 'superseded', ...clientView(dataDir) };
     }
-    return { ok: true, status: 'synced', ingest: response.ingest, ...clientView(dataDir) };
+    return { ok: true, status: 'synced', ingest, ...clientView(dataDir) };
   } catch (err) {
     if (attempt) await recordFailure(dataDir, attempt, err.message);
     return { ok: false, status: 'error', error: err.message, ...clientView(dataDir) };

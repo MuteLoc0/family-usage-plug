@@ -16,7 +16,7 @@ import { emailMemberId, hashConversationId, readAccounts, resolveMember } from '
 import { DEFAULT_PRICING_CONFIG, computeTokenCost, loadPricingConfig, resolvePricingProfile } from '../shared/pricing.mjs';
 import { parseStatusLineQuota, updateWeeklySnapshots } from '../shared/quota_parser.mjs';
 import { DAY_MS, acquireLock, readJson, readOutbox, readSyncState, resolveAppDataDirs, resolveDataDir, writeJson, writeSyncState } from '../shared/store.mjs';
-import { clientView, syncNow } from '../shared/sync_client.mjs';
+import { clientView, collectLocal, syncNow } from '../shared/sync_client.mjs';
 import { createFamilyService } from '../sidecars/family_monitor/service.mjs';
 
 const plugin = fileURLToPath(new URL('..', import.meta.url));
@@ -627,4 +627,294 @@ test('Sidecar handles masked configuration, manual refresh, history, and read-on
   await assert.rejects(sidecar.save({ syncIntervalSec: 5 }), /between 30/);
   assert.equal((await sidecar.save({ enabled: false })).config.enabled, false);
   assert.equal((await sidecar.refresh()).status, 'disabled');
+});
+
+test('anchors mid-week quota refills without next_reset_at change, preserves anchor, and rolls over next week', () => {
+  const t0 = Date.UTC(2026, 10, 28, 13);
+  const geminiNext = t0 + 5 * DAY_MS;
+  const claudeNext = t0 + 4 * DAY_MS;
+  const initial = updateWeeklySnapshots({}, {
+    gemini: { remaining: 0.25, next: geminiNext },
+    claude_gpt: { remaining: 0.90, next: claudeNext },
+  }, t0);
+
+  const t1 = t0 + 10 * minute;
+  const refilled = updateWeeklySnapshots(initial, {
+    gemini: { remaining: 1.0, next: geminiNext },
+    claude_gpt: { remaining: 1.0, next: claudeNext },
+  }, t1);
+  for (const [pool, nextMs] of [['gemini', geminiNext], ['claude_gpt', claudeNext]]) {
+    assert.equal(refilled[pool].last_reset_at, iso(t1), pool);
+    assert.equal(refilled[pool].next_reset_at, iso(nextMs), pool);
+    assert.equal(refilled[pool].reset_source, 'transition_anchor', pool);
+    assert.equal(refilled[pool].reset_confidence, 3, pool);
+  }
+
+  const driftedRefill = updateWeeklySnapshots(initial, {
+    claude_gpt: { remaining: 1.0, next: claudeNext + 10 * minute },
+  }, t1);
+  assert.equal(driftedRefill.claude_gpt.last_reset_at, iso(t1));
+  assert.equal(driftedRefill.claude_gpt.reset_source, 'transition_anchor');
+  assert.equal(driftedRefill.claude_gpt.reset_confidence, 3);
+
+  const t2 = t1 + 15 * minute;
+  const sameCycle = updateWeeklySnapshots(refilled, {
+    gemini: { remaining: 0.96, next: geminiNext },
+    claude_gpt: { remaining: 0.96, next: claudeNext - 5 * minute },
+  }, t2);
+  assert.equal(sameCycle.gemini.last_reset_at, iso(t1));
+  assert.equal(sameCycle.gemini.next_reset_at, iso(geminiNext));
+  assert.equal(sameCycle.gemini.reset_source, 'transition_anchor');
+  assert.equal(sameCycle.gemini.reset_confidence, 3);
+  assert.equal(sameCycle.claude_gpt.last_reset_at, iso(t1));
+  assert.equal(sameCycle.claude_gpt.reset_source, 'transition_anchor');
+  assert.equal(sameCycle.claude_gpt.reset_confidence, 3);
+
+  const t3 = geminiNext + 10 * minute;
+  const rolled = updateWeeklySnapshots(sameCycle, {
+    gemini: { remaining: 0.98, next: geminiNext + 7 * DAY_MS },
+    claude_gpt: { remaining: 0.98, next: claudeNext + 7 * DAY_MS },
+  }, t3);
+  assert.equal(rolled.gemini.last_reset_at, iso(geminiNext));
+  assert.equal(rolled.gemini.next_reset_at, iso(geminiNext + 7 * DAY_MS));
+  assert.equal(rolled.gemini.reset_source, 'transition_anchor');
+  assert.equal(rolled.gemini.reset_confidence, 3);
+  assert.equal(rolled.claude_gpt.last_reset_at, iso(claudeNext));
+  assert.equal(rolled.claude_gpt.next_reset_at, iso(claudeNext + 7 * DAY_MS));
+  assert.equal(rolled.claude_gpt.reset_source, 'transition_anchor');
+  assert.equal(rolled.claude_gpt.reset_confidence, 3);
+});
+
+test('collectLocal uses accounts.json snapshots for scanFloors instead of stale weekly_quota.json while keeping aliases', async (t) => {
+  const { dataDir, env, ide, cli } = workspace(t);
+  const now = Date.now();
+  writeJson(join(dataDir, 'weekly_quota.json'), {
+    aliases: { MODEL_LEGACY_42: 'gemini-4-neon-high' },
+    snapshots: {
+      gemini: {
+        pool_id: 'gemini',
+        observed_at: iso(now - 30 * DAY_MS),
+        remaining_fraction: 0.5,
+        last_reset_at: iso(now - 35 * DAY_MS),
+        next_reset_at: iso(now - 28 * DAY_MS),
+        reset_source: 'next_reset_minus_7d',
+        reset_confidence: 2,
+      },
+      claude_gpt: {
+        pool_id: 'claude_gpt',
+        observed_at: iso(now - 30 * DAY_MS),
+        remaining_fraction: 0.5,
+        last_reset_at: iso(now - 35 * DAY_MS),
+        next_reset_at: iso(now - 28 * DAY_MS),
+        reset_source: 'next_reset_minus_7d',
+        reset_confidence: 2,
+      },
+    },
+  });
+  await observeStatusLine(dataDir, statusLine(now), now);
+  writeTranscript(ide, 'stale-only', [step(1, now - 10 * DAY_MS)], { mtime: now - 10 * DAY_MS });
+  writeTranscript(cli, 'current-conv', [
+    step(1, now - 10 * DAY_MS),
+    step(2, now - 10 * minute, 'MODEL_LEGACY_42'),
+  ], { mtime: now - minute });
+
+  const { outbox } = collectLocal({ dataDir, env, config: loadConfig(dataDir), nowMs: now });
+  assert.equal(outbox.size, 1);
+  const [only] = outbox.values();
+  assert.equal(only.conv_id_hash, hashConversationId('current-conv'));
+  assert.equal(only.step_index, 2);
+  assert.equal(only.model_name, 'gemini-4-neon-high');
+});
+
+test('clientView reports accountReady for multi-account profiles and waitingForAccount only when unowned events exist', async (t) => {
+  const { dataDir, env, cli } = workspace(t);
+  const now = Date.now();
+
+  let view = clientView(dataDir);
+  assert.equal(view.accountReady, false);
+  assert.equal(view.accountName, '');
+  assert.equal(view.waitingForAccount, false);
+
+  writeTranscript(cli, 'unowned-conv', [step(1, now - minute)]);
+  collectLocal({ dataDir, env, config: loadConfig(dataDir), nowMs: now });
+  view = clientView(dataDir);
+  assert.equal(view.accountReady, false);
+  assert.equal(view.waitingForAccount, true);
+
+  await observeStatusLine(dataDir, statusLine(now, { email: 'alice@example.org', conversation_id: 'conv-a' }), now);
+  await observeStatusLine(dataDir, statusLine(now, { email: 'bob@example.org', conversation_id: 'conv-b' }), now);
+  view = clientView(dataDir);
+  assert.equal(view.accountReady, true);
+  assert.equal(view.accountName, '');
+  assert.equal(view.waitingForAccount, true);
+
+  await observeStatusLine(dataDir, statusLine(now, { email: 'alice@example.org', conversation_id: 'unowned-conv' }), now + 1000);
+  collectLocal({ dataDir, env, config: loadConfig(dataDir), nowMs: now + 1000 });
+  view = clientView(dataDir);
+  assert.equal(view.accountReady, true);
+  assert.equal(view.accountName, '');
+  assert.equal(view.waitingForAccount, false);
+});
+
+test('conflicted conversations drop unattributed follow-up events without stalling outbox or waitingForAccount', async (t) => {
+  const { dataDir, env, cli, ide } = workspace(t);
+  const now = Date.now();
+  const sent = [];
+  const server = await jsonServer(t, (req, body, json) => {
+    if (req.url === '/api/v1/sync') sent.push(body);
+    return json({ pricing_config: DEFAULT_PRICING_CONFIG, summary: summary(now) });
+  });
+  await saveConfig(dataDir, { serverUrl: server, groupToken: token });
+
+  const idA = emailMemberId('alice@example.org');
+  const idB = emailMemberId('bob@example.org');
+  const idC = emailMemberId('charlie@example.org');
+  const sharedHash = hashConversationId('shared-conv');
+  const unownedHash = hashConversationId('unowned-conv');
+
+  const sharedPath = writeTranscript(cli, 'shared-conv', [step(1, now - 5 * minute)]);
+  await observeStatusLine(dataDir, statusLine(now, { email: 'alice@example.org', conversation_id: 'shared-conv' }), now - 4 * minute);
+  collectLocal({ dataDir, env, config: loadConfig(dataDir), nowMs: now - 4 * minute });
+
+  await observeStatusLine(dataDir, statusLine(now, { email: 'bob@example.org', conversation_id: 'shared-conv' }), now - 3 * minute);
+  assert.equal(readAccounts(dataDir).conversations[sharedHash], null);
+
+  appendFileSync(sharedPath, JSON.stringify(step(2, now - 2 * minute)) + '\n');
+  writeTranscript(ide, 'unowned-conv', [step(1, now - minute)]);
+
+  const first = await syncNow({ env, force: true, reason: 'manual', now: () => now });
+  assert.equal(first.ok, true);
+  assert.equal(first.waitingForAccount, true);
+  assert.equal(readOutbox(dataDir).size, 1);
+  assert.equal([...readOutbox(dataDir).values()][0].conv_id_hash, unownedHash);
+
+  const firstA = sent.find((body) => body.member.member_id === idA);
+  const firstB = sent.find((body) => body.member.member_id === idB);
+  assert.deepEqual(firstA.events.map((e) => [e.conv_id_hash, e.step_index]), [[sharedHash, 1]]);
+  assert.deepEqual(firstB.events, []);
+
+  await bindAccount(dataDir, 'charlie@example.org', 'Charlie');
+  const second = await syncNow({ env, force: true, reason: 'manual', now: () => now + 1000 });
+  assert.equal(second.ok, true);
+  assert.equal(second.waitingForAccount, false);
+  assert.equal(readOutbox(dataDir).size, 0);
+
+  const charlieBatch = sent.find((body) => body.member.member_id === idC);
+  assert.deepEqual(charlieBatch.events.map((e) => [e.conv_id_hash, e.step_index]), [[unownedHash, 1]]);
+  const allUploaded = sent.flatMap((body) => body.events);
+  assert.ok(!allUploaded.some((e) => e.conv_id_hash === sharedHash && e.step_index === 2));
+});
+
+test('orders quota-bearing batches before event-only batches and aggregates ingest across batches', async (t) => {
+  const { dataDir, env, cli, ide } = workspace(t);
+  const now = Date.now();
+  const eventsOnlyId = emailMemberId('events-only@example.org');
+  const quotaOwnerId = emailMemberId('quota-owner@example.org');
+  const sent = [];
+  const server = await jsonServer(t, (req, body, json) => {
+    if (req.url !== '/api/v1/sync') return json({}, 404);
+    sent.push(body);
+    const ingest = body.member.member_id === quotaOwnerId
+      ? { received_events: 1, inserted_events: 1, updated_events: 0, archived_cycle_events: 2, out_of_range_events: 1 }
+      : { received_events: 2, inserted_events: 1, updated_events: 3, archived_cycle_events: 1, out_of_range_events: 4 };
+    return json({ ingest, pricing_config: DEFAULT_PRICING_CONFIG, summary: summary(now) });
+  });
+  await saveConfig(dataDir, { serverUrl: server, groupToken: token });
+
+  await bindAccount(dataDir, 'events-only@example.org', 'Events Only');
+  writeTranscript(ide, 'conv-events', [step(1, now - 2 * minute), step(2, now - minute)]);
+  await observeStatusLine(
+    dataDir,
+    statusLine(now, { email: 'quota-owner@example.org', conversation_id: 'conv-quota' }),
+    now,
+  );
+  writeTranscript(cli, 'conv-quota', [step(1, now - minute)]);
+
+  const result = await syncNow({ env, force: true, reason: 'manual', now: () => now });
+  assert.equal(result.ok, true);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].member.member_id, quotaOwnerId);
+  assert.equal(sent[0].quota_snapshots.length, 2);
+  assert.equal(sent[1].member.member_id, eventsOnlyId);
+  assert.equal(sent[1].quota_snapshots.length, 0);
+  assert.equal(sent[1].events.length, 2);
+  assert.deepEqual(result.ingest, {
+    received_events: 3,
+    inserted_events: 2,
+    updated_events: 3,
+    archived_cycle_events: 3,
+    out_of_range_events: 5,
+  });
+});
+
+test('statusline bypasses sync cooldown on first account snapshot and mid-week refill transitions', async (t) => {
+  const { dataDir, env } = workspace(t);
+  const now = Date.now();
+  const aliceReset = iso(now + 5 * DAY_MS);
+  const bobReset = iso(now + 5 * DAY_MS);
+  const bobId = emailMemberId('bob@example.org');
+  const sent = [];
+  const server = await jsonServer(t, (req, body, json) => {
+    if (req.url === '/api/v1/sync') sent.push(body);
+    return json({ pricing_config: DEFAULT_PRICING_CONFIG, summary: summary(now) });
+  });
+  await saveConfig(dataDir, { serverUrl: server, groupToken: token });
+
+  const first = await observeStatusLine(dataDir, {
+    email: 'alice@example.org',
+    plan_tier: 'Google AI Pro',
+    quota: { 'gemini-weekly': { remaining_fraction: 0.4, reset_time: aliceReset } },
+  }, now - 5000);
+  assert.deepEqual(first, { changed: true, bypassCooldown: true });
+
+  const steady = await observeStatusLine(dataDir, {
+    email: 'alice@example.org',
+    plan_tier: 'Google AI Pro',
+    quota: { 'gemini-weekly': { remaining_fraction: 0.35, reset_time: aliceReset } },
+  }, now - 4000);
+  assert.deepEqual(steady, { changed: true, bypassCooldown: false });
+
+  const refill = await observeStatusLine(dataDir, {
+    email: 'alice@example.org',
+    plan_tier: 'Google AI Pro',
+    quota: { 'gemini-weekly': { remaining_fraction: 1.0, reset_time: aliceReset } },
+  }, now - 3000);
+  assert.deepEqual(refill, { changed: true, bypassCooldown: true });
+
+  assert.equal((await syncNow({ env, force: true, reason: 'manual' })).ok, true);
+  assert.equal((await syncNow({ env, reason: 'interval' })).status, 'cooldown');
+
+  const waitForWorker = async (predicate) => {
+    await eventually(predicate);
+    await eventually(() => {
+      const release = acquireLock(dataDir, 'sync.lock');
+      if (!release) return false;
+      release();
+      return true;
+    });
+  };
+
+  const firstStatusLine = launch('./bin/run_statusline.sh', [], env, JSON.stringify({
+    email: 'bob@example.org',
+    plan_tier: 'Google AI Pro',
+    quota: { 'gemini-weekly': { remaining_fraction: 0.4, reset_time: bobReset } },
+  }));
+  assert.deepEqual(await firstStatusLine.result, { code: 0, stdout: '', stderr: '' });
+  await waitForWorker(() => sent.some((body) => body.member.member_id === bobId
+    && body.quota_snapshots.some((s) => s.pool_id === 'gemini' && s.remaining_fraction === 0.4)));
+  assert.equal((await syncNow({ env, reason: 'interval' })).status, 'cooldown');
+
+  await delay(5);
+  const refillStatusLine = launch('./bin/run_statusline.sh', [], env, JSON.stringify({
+    email: 'bob@example.org',
+    plan_tier: 'Google AI Pro',
+    quota: { 'gemini-weekly': { remaining_fraction: 1.0, reset_time: bobReset } },
+  }));
+  assert.deepEqual(await refillStatusLine.result, { code: 0, stdout: '', stderr: '' });
+  await waitForWorker(() => sent.some((body) => body.member.member_id === bobId
+    && body.quota_snapshots.some((s) => s.pool_id === 'gemini'
+      && s.remaining_fraction === 1
+      && s.next_reset_at === bobReset
+      && s.reset_source === 'transition_anchor'
+      && s.reset_confidence === 3)));
 });
