@@ -4,6 +4,16 @@ import {
 import { parseStatusLineQuota, updateWeeklySnapshots } from './quota_parser.mjs';
 import { withStateLock } from './store.mjs';
 
+export function resolveSingleAccountId(accounts) {
+  const profiles = accounts?.profiles;
+  if (!profiles || typeof profiles !== 'object') return null;
+  if (accounts.binding && Object.hasOwn(profiles, accounts.binding) && profiles[accounts.binding]) {
+    return accounts.binding;
+  }
+  const ids = Object.keys(profiles);
+  return ids.length === 1 ? ids[0] : null;
+}
+
 export function bindAccount(dataDir, email, name) {
   const id = emailMemberId(email);
   if (!id) throw new Error('Enter the email address of your Antigravity account.');
@@ -59,4 +69,23 @@ export function observeStatusLine(dataDir, input, nowMs = Date.now()) {
       return { changed: true, bypassCooldown };
     }
   }, 100);
+}
+
+export async function observeCliQuota(dataDir, buckets, nowMs = Date.now()) {
+  if (!buckets || typeof buckets !== 'object' || !Object.keys(buckets).length) return false;
+  return withStateLock(dataDir, () => {
+    const accounts = readAccounts(dataDir);
+    const id = resolveSingleAccountId(accounts);
+    if (!id) return false;
+    const profile = accounts.profiles[id];
+    if (profile.quotaObservedAt && nowMs < profile.quotaObservedAt) return false;
+    accounts.profiles[id] = {
+      ...profile,
+      snapshots: updateWeeklySnapshots(profile.snapshots, buckets, nowMs),
+      quotaKey: JSON.stringify(buckets),
+      quotaObservedAt: nowMs,
+    };
+    writeAccounts(dataDir, accounts);
+    return true;
+  });
 }

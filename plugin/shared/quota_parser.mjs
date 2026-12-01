@@ -4,15 +4,36 @@ const WEEKLY_BUCKETS = { 'gemini-weekly': 'gemini', '3p-weekly': 'claude_gpt' };
 const NEXT_RESET_TOLERANCE_MS = 30 * 60_000;
 const MID_WEEK_ANCHOR_MARGIN_MS = 600_000;
 
+function parseWeeklyBucket(bucket) {
+  if (!bucket || typeof bucket !== 'object' || bucket.disabled) return null;
+  const parsedNext = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : NaN;
+  const next = Number.isFinite(parsedNext) && parsedNext > 0 ? parsedNext : NaN;
+  const fraction = bucket.remaining_fraction;
+  const remaining = Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? fraction : null;
+  return remaining !== null || Number.isFinite(next) ? { remaining, next } : null;
+}
+
 export function parseStatusLineQuota(quota) {
   const buckets = {};
   for (const [id, pool] of Object.entries(WEEKLY_BUCKETS)) {
-    const bucket = quota?.[id];
-    if (!bucket || bucket.disabled) continue;
-    const next = typeof bucket.reset_time === 'string' ? Date.parse(bucket.reset_time) : NaN;
-    const fraction = bucket.remaining_fraction;
-    const remaining = Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? fraction : null;
-    if (remaining !== null || Number.isFinite(next)) buckets[pool] = { remaining, next };
+    const parsed = parseWeeklyBucket(quota?.[id]);
+    if (parsed) buckets[pool] = parsed;
+  }
+  return buckets;
+}
+
+export function parseCliUsageQuota(payload) {
+  const buckets = {};
+  if (payload?.status !== 'SUCCESS') return buckets;
+  const groups = payload?.command?.data?.groups;
+  if (!Array.isArray(groups)) return buckets;
+  for (const group of groups) {
+    if (!Array.isArray(group?.buckets)) continue;
+    for (const bucket of group.buckets) {
+      if (!bucket || typeof bucket !== 'object' || !Object.hasOwn(WEEKLY_BUCKETS, bucket.id)) continue;
+      const parsed = parseWeeklyBucket(bucket);
+      if (parsed) buckets[WEEKLY_BUCKETS[bucket.id]] = parsed;
+    }
   }
   return buckets;
 }

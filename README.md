@@ -194,13 +194,19 @@ node ./plugin/bin/family_usage_cli.mjs pricing
 }
 ```
 
-按 [Google CLI 状态栏契约](https://antigravity.google/docs/cli/statusline/) 读取 `email`、`conversation_id`、`plan_tier` 和 `quota`。邮箱在本机规范化并哈希。至少一位家庭成员需要运行已配置的交互式 CLI 来提供周额度更新，签入方式和额度桶由 Antigravity 决定。账号信息不完整时，用量保留在本机队列。
+按 [Google CLI 状态栏契约](https://antigravity.google/docs/cli/statusline/) 读取 `email`、`conversation_id`、`plan_tier` 和 `quota`。邮箱在本机规范化并哈希。交互式 CLI `statusLine` 仍是自动带账号邮箱识别与周额度更新的首选通道，签入方式和额度桶由 Antigravity 决定。账号信息不完整时，用量保留在本机队列。
 
 使用 App 或无界面 CLI 的单账号机器，可在终端显式绑定。命令从输入读取邮箱，设置适用于尚无归属的本机用量，包括本机已收集的待归属记录。已有明确归属的对话及待传事件继续使用原账号。共用设备上有多个账号时，交互式 CLI 可分别标识各自的对话；若同一会话被多个账号先后触碰，会标记为冲突，不再让未归属事件滞留在本地队列。本地扫描窗口优先采用 `accounts.json` 中各账号最新的周额度快照（而非历史遗留的 `weekly_quota.json`），同步时优先发送带额度快照的账号批次。
 
 ```bash
 node ./plugin/bin/family_usage_cli.mjs bind-account --name "我的展示名"
 ```
+
+**Headless CLI 合规官方额度刷新（`agy -p /usage --output-format json`）**：
+- **0 Token 消耗、不创建会话**：通过官方 Headless CLI 按需查询当前周额度。
+- **仅在同步阶段调用**：仅在 Sidecar 启动 / 定时 / 手动「立即刷新」、CLI `sync` 及 MCP `family_usage_refresh` 时触发——常规同步带 **60 秒**节流，手动刷新强制拉取；绝不在 3 秒 Lifecycle Hook 内调用；未安装 `agy` CLI 或调用失败时静默降级，不影响正常同步。
+- **安全归因边界**：因 `/usage` 输出不包含邮箱，仅在本机存在明确单一账号（已执行 `bind-account` 绑定，或 `accounts.profiles` 仅 1 个账号）时才将快照写入该账号；多账号无绑定共用机仍仅以带 `email` 的交互式 CLI `statusLine` 为准。
+- **App 使用体验**：Antigravity App 用户在配置好 `bind-account` 并安装 `agy` CLI 后，直接在 Sidecar 点击 **「立即刷新」** 即可拉取最新官方额度（各池卡片底部会独立显示官方「额度快照」采样时间，方便与顶部服务端「上次同步」时间区分），无需每次切到交互式终端；交互式 CLI 的 `statusLine` 仍是自动带邮箱识别的首选通道。
 
 插件使用 [Lifecycle Hooks](https://antigravity.google/docs/hooks) 提供的会话和日志路径、[插件 MCP 配置](https://antigravity.google/docs/build-plugins#plugin-path-variables) 与 [Sidecar](https://antigravity.google/docs/sidecars)。日志内部的模型和 token 字段，以及 App 附带的 Sidecar 网页桥接，受客户端版本影响。项目通过 Google CLI 的严格校验检查插件清单。
 

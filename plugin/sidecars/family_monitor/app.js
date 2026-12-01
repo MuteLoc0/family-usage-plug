@@ -121,6 +121,11 @@ function metricCard(stats, id, live = true) {
   const reset = stats?.next_reset_at;
   const range = stats?.last_reset_at
     ? `${date(stats.last_reset_at)} – ${date(reset)}` : '等待周重置时间';
+  const snapshotAt = stats?.official_snapshot_at;
+  const snapshot = live
+    ? `<p class="snapshot-time">${Number.isFinite(Date.parse(snapshotAt))
+      ? `额度快照 ${date(snapshotAt)}` : '尚未采集官方额度'}</p>`
+    : '';
   return `<article class="card metric">
     <h3>${escape(labels[id] || stats.pool_label)}</h3>
     <p class="window">${range}${live && reset ? `<span class="countdown" data-reset="${escape(reset)}"></span>` : ''}</p>
@@ -129,6 +134,7 @@ function metricCard(stats, id, live = true) {
       <div><dt>API 等价价值</dt><dd>${money(stats?.tracked_cost_usd)}<span class="unit">${money(stats?.tracked_cost_cny, '¥')}</span></dd></div>
       <div><dt>未归因损耗</dt><dd>${percent(stats?.unattributed_pct)}</dd></div>
     </dl>
+    ${snapshot}
   </article>`;
 }
 

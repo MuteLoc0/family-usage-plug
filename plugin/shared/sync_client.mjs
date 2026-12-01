@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { observeCliQuota, resolveSingleAccountId } from './account_state.mjs';
+import { fetchCliUsageQuota } from './cli_quota.mjs';
 import { collectToOutbox, priceEvent } from './collector.mjs';
 import { isConfigured, loadConfig, requestServer } from './config.mjs';
 import { clientKind, newDeviceId, readAccounts, resolveMember, sha256, writeAccounts } from './identity.mjs';
@@ -58,7 +60,8 @@ export function clientView(dataDir) {
   const { groupToken, ...masked } = config;
   const accounts = readAccounts(dataDir);
   const profiles = Object.values(accounts.profiles);
-  const profile = accounts.profiles[accounts.binding] || (profiles.length === 1 ? profiles[0] : null);
+  const singleAccountId = resolveSingleAccountId(accounts);
+  const profile = singleAccountId ? accounts.profiles[singleAccountId] : null;
   return {
     config: { ...masked, hasGroupToken: Boolean(groupToken) },
     accountName: profile?.name || '',
@@ -225,10 +228,21 @@ export async function syncNow({
     if (started.status) return { ok: false, status: started.status, ...clientView(dataDir) };
 
     const { config, scope } = started;
+    const accounts = readAccounts(dataDir);
+    const singleAccountId = resolveSingleAccountId(accounts);
+    if (singleAccountId) {
+      const observedAt = accounts.profiles[singleAccountId]?.quotaObservedAt || 0;
+      if (force || !observedAt || nowMs - observedAt >= 60_000) {
+        const buckets = await fetchCliUsageQuota({ env });
+        if (buckets) await observeCliQuota(dataDir, buckets, now());
+      }
+    }
+
+    const syncNowMs = Math.max(nowMs, now());
     const pending = await withStateLock(dataDir, () => {
       const current = loadConfig(dataDir);
       if (!current.enabled || scopeOf(current) !== scope) return null;
-      const { pricing, outbox, accounts } = collectLocal({ dataDir, env, config: current, nowMs });
+      const { pricing, outbox, accounts } = collectLocal({ dataDir, env, config: current, nowMs: syncNowMs });
       const groups = new Map();
       for (const [key, event] of outbox) {
         if (!accounts.profiles[event.memberId]) continue;
@@ -241,10 +255,10 @@ export async function syncNow({
       for (const [id, profile] of Object.entries(accounts.profiles)) {
         const sent = groups.get(id) || new Map();
         const quotaSnapshots = Object.values(profile.snapshots || {}).filter(snapshot =>
-          !snapshot.next_reset_at || Date.parse(snapshot.next_reset_at) > nowMs);
+          !snapshot.next_reset_at || Date.parse(snapshot.next_reset_at) > syncNowMs);
         if (!sent.size && !quotaSnapshots.length) continue;
         batches.push({ sent, body: {
-          client_utc: new Date(nowMs).toISOString(), client_version: CLIENT_VERSION,
+          client_utc: new Date(syncNowMs).toISOString(), client_version: CLIENT_VERSION,
           sync_reason: reason, client_pricing_version: pricing.version,
           member: resolveMember(id, profile, ensureDeviceId(dataDir), clientKind(env)),
           quota_snapshots: quotaSnapshots,

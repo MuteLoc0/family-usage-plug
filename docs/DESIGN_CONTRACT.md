@@ -574,20 +574,25 @@ Environment variables & CLI flags (CLI overrides env):
    - The outbox retains events with unresolved ownership (excluding conflicted multi-account conversations). Each uploaded batch contains events and quota snapshots for one account, and sync prioritizes account batches carrying quota snapshots. Explicit binding claims the unowned local entries; an already owned event retains its original account.
    - `syncIntervalSec`: default `300` (5 minutes; min `30`).
 4. **Hook Non-Blocking Contract (`hooks/tracker.mjs`, 3s timeout)**:
-   - Reads stdin payload, performs a bounded local transcript scan (preferring the latest per-account weekly quota snapshots in `accounts.json` over legacy `weekly_quota.json` for the local scan window), appends sanitized delta events into `outbox.jsonl` (deduped locally by `(conv_id_hash, step_index)`), NEVER performs remote HTTP inside the hook!
+   - Reads stdin payload, performs a bounded local transcript scan (preferring the latest per-account weekly quota snapshots in `accounts.json` over legacy `weekly_quota.json` for the local scan window), appends sanitized delta events into `outbox.jsonl` (deduped locally by `(conv_id_hash, step_index)`), NEVER performs remote HTTP or invokes headless CLI quota refresh inside the hook!
    - Spawns `bin/sync_worker.mjs` with `{ detached: true, stdio: 'ignore' }` + `.unref()` ONLY when:
      - `serverUrl` and `groupToken` are configured, AND
      - (`eventName === 'SessionStart'` and `now - lastSyncAt >= 15_000`) OR (`now - lastSyncAt >= syncIntervalSec * 1000`).
    - `sync_worker.mjs` acquires `sync.lock` (non-blocking fail-fast if another sync is running), performs `POST /api/v1/sync` for owned events and fresh quota snapshots, or reads `GET /api/v1/summary`, adopts server `pricing_config` & authoritative `last_reset_at`, caches latest `summary` into `cached_summary.json`, clears acked outbox items, and exits cleanly.
    - On network failure: retains `outbox.jsonl` for next retry, records last error in `sync_state.json`, never crashes or blocks.
-5. **Sidecar (`sidecars/family_monitor/`)**:
+5. **Headless Official Quota Refresh (`agy -p /usage --output-format json`)**:
+   - Compliant official quota polling channel via the Antigravity headless CLI: consumes **0 tokens** and creates **no conversation**.
+   - **Sync-Phase-Only Execution**: Invoked on demand strictly during sync phases — Sidecar startup / periodic timer / manual refresh (`立即刷新`), CLI `sync`, and MCP `family_usage_refresh`. Regular syncs are throttled at **60s**, while manual refresh forces an immediate fetch. It is **NEVER** called inside the 3s Lifecycle Hook (`hooks/tracker.mjs`), and silently degrades if `agy` CLI is not installed or the command fails.
+   - **Safe Attribution Boundary**: Because `/usage` output does not include an email address, snapshots are written only when the machine has a single unambiguous account (explicitly bound via `bind-account`, or `accounts.profiles` contains exactly 1 account). Shared multi-account machines without an explicit binding rely exclusively on the interactive CLI `statusLine` (which includes `email`).
+   - **Surface Ergonomics**: Antigravity App users with `bind-account` configured and `agy` CLI installed can click **立即刷新** directly in the Sidecar to fetch the latest official quota without switching to an interactive terminal. The interactive CLI `statusLine` remains the preferred primary channel for automatic email-aware account identification.
+6. **Sidecar (`sidecars/family_monitor/`)**:
    - On startup: immediately calls `syncNow({ reason: 'startup' })` if configured; starts timer every `syncIntervalSec * 1000` (default 5 min, dynamically re-armed when user changes interval).
    - UI exposes:
      - Header with current UTC-aligned weekly cycle range & next reset countdown (formatted in local timezone), last sync time, and **Manual Refresh (`立即刷新`)** button (bypasses 5-min throttle).
      - Pool switcher: `总览` / `Gemini Models` / `Claude & GPT`.
-     - Core cards: Family official weekly consumption, tracked API value (USD/CNY), unattributed loss, member comparison table (`tabular-nums`, API value USD/CNY, benchmark %, tracked share % summing to 100% per pool, per-model expandable details).
+     - Core cards: Family official weekly consumption, tracked API value (USD/CNY), unattributed loss, official quota snapshot observation time (`official_snapshot_at`, formatted in local timezone and distinct from last server sync time), and member comparison table (`tabular-nums`, API value USD/CNY, benchmark %, tracked share % summing to 100% per pool, per-model expandable details).
      - Collapsible/tabbed views: **历史周记录** (archived cycles), **单价与基准** (read-only server pricing and weekly USD benchmarks), and **连接设置** (server domain or `ip:port`, connectivity test, `groupToken`, sync interval, locked account identification, and read-only account name).
-6. **`agy` CLI Support**:
+7. **`agy` CLI Support**:
    - `mcp_config.json` registers `bin/mcp_server.mjs` (zero-dependency JSON-RPC 2.0 stdio MCP server) exposing:
      - `family_usage_summary`
      - `family_usage_refresh` (triggers immediate manual sync)

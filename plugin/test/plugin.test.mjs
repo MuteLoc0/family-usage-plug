@@ -2,19 +2,20 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { processHookEvent } from '../hooks/tracker.mjs';
+import { fetchCliUsageQuota, findAgyBinary } from '../shared/cli_quota.mjs';
 import { loadConfig, normalizeServerUrl, saveConfig, testServerConnection } from '../shared/config.mjs';
 import { bindAccount, observeStatusLine } from '../shared/account_state.mjs';
 import { emailMemberId, hashConversationId, readAccounts, resolveMember } from '../shared/identity.mjs';
 import { DEFAULT_PRICING_CONFIG, computeTokenCost, loadPricingConfig, resolvePricingProfile } from '../shared/pricing.mjs';
-import { parseStatusLineQuota, updateWeeklySnapshots } from '../shared/quota_parser.mjs';
+import { parseCliUsageQuota, parseStatusLineQuota, updateWeeklySnapshots } from '../shared/quota_parser.mjs';
 import { DAY_MS, acquireLock, readJson, readOutbox, readSyncState, resolveAppDataDirs, resolveDataDir, writeJson, writeSyncState } from '../shared/store.mjs';
 import { clientView, collectLocal, syncNow } from '../shared/sync_client.mjs';
 import { createFamilyService } from '../sidecars/family_monitor/service.mjs';
@@ -39,7 +40,7 @@ function workspace(t) {
   const dataDir = join(home, 'state');
   const env = {
     PATH: process.env.PATH, HOME: home, AGY_FAMILY_DATA_DIR: dataDir,
-    ANTIGRAVITY_APP_DATA_DIR: ide,
+    ANTIGRAVITY_APP_DATA_DIR: ide, AGY_FAMILY_DISABLE_CLI_QUOTA: '1',
   };
   return { ide, cli, dataDir, env };
 }
@@ -429,7 +430,14 @@ test('hooks debounce a detached SessionStart sync and throttle PostInvocation an
   } finally {
     releaseSlow();
   }
+  const waitForUnlock = () => eventually(() => {
+    const release = acquireLock(dataDir, 'sync.lock');
+    if (!release) return false;
+    release();
+    return true;
+  });
   await eventually(() => clientView(dataDir).sync.lastSyncAt);
+  await waitForUnlock();
   await run('SessionStart');
   assert.equal(seen.length, 1);
   writeSyncState(dataDir, { ...readSyncState(dataDir), lastSyncAttemptAt: iso(Date.now() - 299_000) });
@@ -440,6 +448,7 @@ test('hooks debounce a detached SessionStart sync and throttle PostInvocation an
   writeSyncState(dataDir, { ...readSyncState(dataDir), lastSyncAttemptAt: iso(Date.now() - 301_000) });
   await run('Stop');
   await eventually(() => seen.length === 2);
+  await waitForUnlock();
   assert.equal(seen[1].sync_reason, 'interval');
 
   assert.deepEqual(resolveAppDataDirs(env).sort(), [cli, ide].sort());
@@ -917,4 +926,343 @@ test('statusline bypasses sync cooldown on first account snapshot and mid-week r
       && s.next_reset_at === bobReset
       && s.reset_source === 'transition_anchor'
       && s.reset_confidence === 3)));
+});
+
+function cliUsagePayload(groups, status = 'SUCCESS') {
+  return {
+    status,
+    command: {
+      name: 'usage',
+      data: { groups },
+    },
+  };
+}
+
+function writeMockAgy(dir, name, source) {
+  mkdirSync(dir, { recursive: true });
+  const scriptPath = join(dir, name);
+  const shebang = /\s/.test(process.execPath) ? '#!/usr/bin/env node' : `#!${process.execPath}`;
+  writeFileSync(scriptPath, `${shebang}\n${source}\n`);
+  chmodSync(scriptPath, 0o755);
+  return scriptPath;
+}
+
+function readCallCount(counterPath) {
+  if (!existsSync(counterPath)) return 0;
+  return readFileSync(counterPath, 'utf8').trim().split('\n').filter(Boolean).length;
+}
+
+test('parseCliUsageQuota parses weekly buckets, ignores 5h and disabled buckets, filters epoch 0 resets, and rejects non-SUCCESS', () => {
+  const now = Date.UTC(2026, 10, 28, 13);
+  const geminiReset = now + 5 * DAY_MS;
+  const thirdPartyReset = now + 4 * DAY_MS;
+  const payload = cliUsagePayload([
+    {
+      name: 'Gemini',
+      buckets: [
+        { id: 'gemini-5h', remaining_fraction: 0.12, reset_time: iso(now + 2 * 60 * minute) },
+        { id: 'gemini-weekly', remaining_fraction: 0.42, reset_time: iso(geminiReset) },
+        { id: 'gemini-argon-wtu-weekly', remaining_fraction: 0.99, reset_time: iso(now + 6 * DAY_MS) },
+      ],
+    },
+    {
+      name: 'Third-Party',
+      buckets: [
+        { id: '3p-5h', remaining_fraction: 0.25, reset_time: iso(now + 3 * 60 * minute) },
+        { id: '3p-weekly', remaining_fraction: 0.78, reset_time: iso(thirdPartyReset) },
+      ],
+    },
+  ]);
+
+  const parsed = parseCliUsageQuota(payload);
+  assert.deepEqual(parsed, {
+    gemini: { remaining: 0.42, next: geminiReset },
+    claude_gpt: { remaining: 0.78, next: thirdPartyReset },
+  });
+
+  const withDisabled = parseCliUsageQuota(cliUsagePayload([
+    {
+      buckets: [
+        { id: 'gemini-weekly', disabled: true, remaining_fraction: 0.5, reset_time: iso(geminiReset) },
+        { id: '3p-weekly', remaining_fraction: 0.6, reset_time: iso(thirdPartyReset) },
+      ],
+    },
+  ]));
+  assert.deepEqual(withDisabled, {
+    claude_gpt: { remaining: 0.6, next: thirdPartyReset },
+  });
+
+  const withEpochZero = parseCliUsageQuota(cliUsagePayload([
+    {
+      buckets: [
+        { id: 'gemini-weekly', remaining_fraction: 0.65, reset_time: '1970-01-01T00:00:00Z' },
+        { id: '3p-weekly', remaining_fraction: null, reset_time: '1970-01-01T00:00:00Z' },
+      ],
+    },
+  ]));
+  assert.deepEqual(Object.keys(withEpochZero), ['gemini']);
+  assert.equal(withEpochZero.gemini.remaining, 0.65);
+  assert.ok(Number.isNaN(withEpochZero.gemini.next));
+
+  assert.deepEqual(parseCliUsageQuota(cliUsagePayload(payload.command.data.groups, 'ERROR')), {});
+  assert.deepEqual(parseCliUsageQuota(cliUsagePayload(payload.command.data.groups, 'FAILED')), {});
+  assert.deepEqual(parseCliUsageQuota({ status: 'SUCCESS', command: { data: {} } }), {});
+  assert.deepEqual(parseCliUsageQuota(null), {});
+});
+
+test('findAgyBinary and fetchCliUsageQuota support mock execution, failure degradation, timeout, and uninitialized CLI guard', async (t) => {
+  const { cli, env } = workspace(t);
+  const now = Date.UTC(2026, 10, 28, 13);
+  const binDir = join(env.HOME, 'mock-bin');
+  const validPayload = cliUsagePayload([
+    {
+      buckets: [
+        { id: 'gemini-5h', remaining_fraction: 0.1, reset_time: iso(now + 60 * minute) },
+        { id: 'gemini-weekly', remaining_fraction: 0.6, reset_time: iso(now + 5 * DAY_MS) },
+        { id: '3p-weekly', remaining_fraction: 0.85, reset_time: iso(now + 4 * DAY_MS) },
+      ],
+    },
+  ]);
+
+  const okScript = writeMockAgy(binDir, 'agy-ok', `
+    const expected = ['-p', '/usage', '--output-format', 'json'];
+    if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(expected)) process.exit(2);
+    process.stdout.write(${JSON.stringify(JSON.stringify(validPayload))});
+  `);
+  const failScript = writeMockAgy(binDir, 'agy-fail', `
+    process.stdout.write(${JSON.stringify(JSON.stringify(validPayload))});
+    process.exit(1);
+  `);
+  const invalidJsonScript = writeMockAgy(binDir, 'agy-bad-json', `
+    process.stdout.write('{not-json');
+  `);
+  const slowScript = writeMockAgy(binDir, 'agy-slow', `
+    setTimeout(() => {
+      process.stdout.write(${JSON.stringify(JSON.stringify(validPayload))});
+    }, 5000);
+  `);
+  const nonExecPath = join(binDir, 'agy-nonexec');
+  writeFileSync(nonExecPath, '#!/usr/bin/env node\n');
+  chmodSync(nonExecPath, 0o644);
+
+  assert.equal(findAgyBinary({ ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '1', AGY_BIN: okScript }), null);
+  assert.equal(findAgyBinary({ ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0', AGY_BIN: okScript }), okScript);
+  assert.equal(findAgyBinary({ ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0', AGY_BIN: nonExecPath }), null);
+  assert.equal(findAgyBinary({ ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0', AGY_BIN: join(binDir, 'missing') }), null);
+
+  const enabledEnv = (bin) => ({ ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0', AGY_BIN: bin });
+  const parsed = await fetchCliUsageQuota({ env: enabledEnv(okScript) });
+  assert.deepEqual(parsed, {
+    gemini: { remaining: 0.6, next: now + 5 * DAY_MS },
+    claude_gpt: { remaining: 0.85, next: now + 4 * DAY_MS },
+  });
+
+  assert.equal(await fetchCliUsageQuota({ env: enabledEnv(failScript) }), null);
+  assert.equal(await fetchCliUsageQuota({ env: enabledEnv(invalidJsonScript) }), null);
+
+  const startMs = performance.now();
+  assert.equal(await fetchCliUsageQuota({ env: enabledEnv(slowScript), timeoutMs: 150 }), null);
+  assert.ok(performance.now() - startMs < 2000, 'timed-out agy invocation should return promptly');
+
+  const spyPath = join(env.HOME, 'path-spy.log');
+  const pathAgy = writeMockAgy(binDir, 'agy', `
+    import { appendFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(spyPath)}, 'called\\n');
+    process.stdout.write(${JSON.stringify(JSON.stringify(validPayload))});
+  `);
+  const pathEnv = {
+    ...env,
+    AGY_FAMILY_DISABLE_CLI_QUOTA: '0',
+    PATH: [binDir, dirname(process.execPath), env.PATH].filter(Boolean).join(delimiter),
+  };
+  assert.equal(findAgyBinary(pathEnv), pathAgy);
+  assert.equal(await fetchCliUsageQuota({ env: pathEnv }), null);
+  assert.equal(readCallCount(spyPath), 0);
+  assert.equal(await fetchCliUsageQuota({ env: { ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0' } }), null);
+
+  writeJson(join(cli, 'settings.json'), {});
+  const afterInit = await fetchCliUsageQuota({ env: pathEnv });
+  assert.deepEqual(afterInit, parsed);
+  assert.equal(readCallCount(spyPath), 1);
+});
+
+test('syncNow pulls /usage for a single bound account, advances weekly resets, and enforces 60s throttling', async (t) => {
+  const { dataDir, env } = workspace(t);
+  const t0 = Date.UTC(2026, 10, 28, 13);
+  const payloadPath = join(env.HOME, 'mock-usage.json');
+  const counterPath = join(env.HOME, 'mock-agy-calls.log');
+  const mockAgy = writeMockAgy(join(env.HOME, 'mock-bin'), 'agy-dynamic', `
+    import { appendFileSync, readFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(counterPath)}, 'call\\n');
+    process.stdout.write(readFileSync(${JSON.stringify(payloadPath)}, 'utf8'));
+  `);
+  const cliEnv = { ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0', AGY_BIN: mockAgy };
+
+  const sent = [];
+  const server = await jsonServer(t, (req, body, json) => {
+    if (req.url === '/api/v1/sync') {
+      sent.push(body);
+      return json({ pricing_config: DEFAULT_PRICING_CONFIG, summary: summary(t0) });
+    }
+    return json({}, 404);
+  });
+  await saveConfig(dataDir, { serverUrl: server, groupToken: token, syncIntervalSec: 30 });
+  await bindAccount(dataDir, account.email, account.name);
+  const memberId = emailMemberId(account.email);
+
+  writeJson(payloadPath, cliUsagePayload([
+    {
+      buckets: [
+        { id: 'gemini-weekly', remaining_fraction: 0.55, reset_time: iso(t0 + 5 * DAY_MS) },
+        { id: '3p-weekly', remaining_fraction: 0.7, reset_time: iso(t0 + 4 * DAY_MS) },
+      ],
+    },
+  ]));
+
+  const first = await syncNow({ force: true, reason: 'manual', env: cliEnv, now: () => t0 });
+  assert.equal(first.ok, true);
+  assert.equal(first.status, 'synced');
+  assert.equal(readCallCount(counterPath), 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].member.member_id, memberId);
+  assert.deepEqual(sent[0].quota_snapshots.find((s) => s.pool_id === 'gemini'), {
+    pool_id: 'gemini',
+    observed_at: iso(t0),
+    remaining_fraction: 0.55,
+    next_reset_at: iso(t0 + 5 * DAY_MS),
+    last_reset_at: iso(t0 - 2 * DAY_MS),
+    reset_source: 'next_reset_minus_7d',
+    reset_confidence: 2,
+  });
+  assert.equal(sent[0].quota_snapshots.find((s) => s.pool_id === 'claude_gpt').remaining_fraction, 0.7);
+  assert.equal(readAccounts(dataDir).profiles[memberId].quotaObservedAt, t0);
+  assert.equal(readAccounts(dataDir).profiles[memberId].snapshots.gemini.remaining_fraction, 0.55);
+
+  writeJson(payloadPath, cliUsagePayload([
+    {
+      buckets: [
+        { id: 'gemini-weekly', remaining_fraction: 0.4, reset_time: iso(t0 + 5 * DAY_MS) },
+        { id: '3p-weekly', remaining_fraction: 0.6, reset_time: iso(t0 + 4 * DAY_MS) },
+      ],
+    },
+  ]));
+
+  const throttled = await syncNow({ force: false, reason: 'interval', env: cliEnv, now: () => t0 + 35_000 });
+  assert.equal(throttled.ok, true);
+  assert.equal(throttled.status, 'synced');
+  assert.equal(readCallCount(counterPath), 1);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].quota_snapshots.find((s) => s.pool_id === 'gemini').remaining_fraction, 0.55);
+
+  const t1 = t0 + 45_000;
+  writeJson(payloadPath, cliUsagePayload([
+    {
+      buckets: [
+        { id: 'gemini-weekly', remaining_fraction: 0.98, reset_time: iso(t0 + 12 * DAY_MS) },
+        { id: '3p-weekly', remaining_fraction: 1.0, reset_time: iso(t0 + 4 * DAY_MS) },
+      ],
+    },
+  ]));
+  const forced = await syncNow({ force: true, reason: 'manual', env: cliEnv, now: () => t1 });
+  assert.equal(forced.ok, true);
+  assert.equal(readCallCount(counterPath), 2);
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent[2].quota_snapshots.find((s) => s.pool_id === 'gemini'), {
+    pool_id: 'gemini',
+    observed_at: iso(t1),
+    remaining_fraction: 0.98,
+    next_reset_at: iso(t0 + 12 * DAY_MS),
+    last_reset_at: iso(t0 + 5 * DAY_MS),
+    reset_source: 'transition_anchor',
+    reset_confidence: 3,
+  });
+  assert.deepEqual(sent[2].quota_snapshots.find((s) => s.pool_id === 'claude_gpt'), {
+    pool_id: 'claude_gpt',
+    observed_at: iso(t1),
+    remaining_fraction: 1,
+    next_reset_at: iso(t0 + 4 * DAY_MS),
+    last_reset_at: iso(t1),
+    reset_source: 'transition_anchor',
+    reset_confidence: 3,
+  });
+  const stored = readAccounts(dataDir).profiles[memberId];
+  assert.equal(stored.quotaObservedAt, t1);
+  assert.equal(stored.snapshots.gemini.last_reset_at, iso(t0 + 5 * DAY_MS));
+  assert.equal(stored.snapshots.gemini.reset_confidence, 3);
+  assert.equal(stored.snapshots.claude_gpt.last_reset_at, iso(t1));
+
+  const t2 = t1 + 65_000;
+  const afterWindow = await syncNow({ force: false, reason: 'interval', env: cliEnv, now: () => t2 });
+  assert.equal(afterWindow.ok, true);
+  assert.equal(readCallCount(counterPath), 3);
+});
+
+test('syncNow skips /usage on unbound multi-account machines to prevent cross-account attribution', async (t) => {
+  const { dataDir, env } = workspace(t);
+  const now = Date.now();
+  const counterPath = join(env.HOME, 'multi-account-calls.log');
+  const mockAgy = writeMockAgy(join(env.HOME, 'mock-bin'), 'agy-multi', `
+    import { appendFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(counterPath)}, 'call\\n');
+    process.stdout.write(${JSON.stringify(JSON.stringify(cliUsagePayload([
+      { buckets: [{ id: 'gemini-weekly', remaining_fraction: 0.99, reset_time: iso(now + 5 * DAY_MS) }] },
+    ])))});
+  `);
+  const cliEnv = { ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0', AGY_BIN: mockAgy };
+
+  const sent = [];
+  const server = await jsonServer(t, (req, body, json) => {
+    if (req.url === '/api/v1/sync') sent.push(body);
+    return json({ pricing_config: DEFAULT_PRICING_CONFIG, summary: summary(now) });
+  });
+  await saveConfig(dataDir, { serverUrl: server, groupToken: token });
+  await observeStatusLine(dataDir, statusLine(now, { email: 'alice@example.org', conversation_id: 'conv-a' }), now - 2 * minute);
+  await observeStatusLine(dataDir, statusLine(now, { email: 'bob@example.org', conversation_id: 'conv-b' }), now - 2 * minute);
+
+  const accounts = readAccounts(dataDir);
+  assert.equal(accounts.binding, null);
+  assert.equal(Object.keys(accounts.profiles).length, 2);
+
+  const result = await syncNow({ force: true, reason: 'manual', env: cliEnv, now: () => now });
+  assert.equal(result.ok, true);
+  assert.equal(sent.length, 2);
+  assert.equal(readCallCount(counterPath), 0);
+});
+
+test('syncNow degrades gracefully and still uploads outbox events when mock agy exits non-zero', async (t) => {
+  const { dataDir, env, ide } = workspace(t);
+  const now = Date.now();
+  const counterPath = join(env.HOME, 'failing-agy-calls.log');
+  const mockAgy = writeMockAgy(join(env.HOME, 'mock-bin'), 'agy-error', `
+    import { appendFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(counterPath)}, 'call\\n');
+    process.exit(1);
+  `);
+  const cliEnv = { ...env, AGY_FAMILY_DISABLE_CLI_QUOTA: '0', AGY_BIN: mockAgy };
+
+  const sent = [];
+  const server = await jsonServer(t, (req, body, json) => {
+    if (req.url === '/api/v1/sync') {
+      sent.push(body);
+      return json({
+        ingest: { received_events: body.events.length, inserted_events: body.events.length },
+        pricing_config: DEFAULT_PRICING_CONFIG,
+        summary: summary(now),
+      });
+    }
+    return json({}, 404);
+  });
+  await saveConfig(dataDir, { serverUrl: server, groupToken: token });
+  await bindAccount(dataDir, account.email, account.name);
+  writeTranscript(ide, 'graceful-degrade-conv', [step(1, now - minute)]);
+
+  const result = await syncNow({ force: true, reason: 'manual', env: cliEnv, now: () => now });
+  assert.equal(readCallCount(counterPath), 1);
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'synced');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].quota_snapshots.length, 0);
+  assert.equal(sent[0].events.length, 1);
+  assert.equal(sent[0].events[0].conv_id_hash, hashConversationId('graceful-degrade-conv'));
+  assert.equal(readOutbox(dataDir).size, 0);
 });

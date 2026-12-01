@@ -84,13 +84,14 @@ h3 { font-size: 14px; font-weight: 650; }
 .card { background: var(--fu-surface); border: 1px solid var(--fu-line); border-radius: 10px; }
 .metrics-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 10px; }
 .metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 12px; margin-bottom: 18px; }
-.metric { padding: 15px; }
+.metric { padding: 15px; display: flex; flex-direction: column; }
 .window { margin: 4px 0 11px; color: var(--fu-muted); font-size: 12px; }
 .countdown { color: var(--fu-accent); font-weight: 600; display: block; margin-top: 2px; }
-.metric-values { display: grid; grid-template-columns: repeat(3, auto); gap: 8px; margin: 0; }
+.metric-values { display: grid; grid-template-columns: repeat(3, auto); gap: 8px; margin: 0 0 auto; }
 .metric-values dt, .muted, .unit { color: var(--fu-muted); font-size: 12px; }
 .metric-values dd { margin: 2px 0 0; font-size: clamp(16px, 2.5vw, 23px); font-weight: 650; line-height: 1.25; }
 .metric-values .unit { display: block; font-weight: 400; margin-top: 2px; }
+.snapshot-time { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--fu-line); color: var(--fu-muted); font-size: 12px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .section-heading label { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--fu-muted); white-space: nowrap; }
 .table-scroll { overflow-x: auto; }
